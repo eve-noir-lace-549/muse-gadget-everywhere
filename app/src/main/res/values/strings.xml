@@ -216,6 +216,8 @@
     <string name="voice_grace_waiting">Waiting to send… You can keep speaking.</string>
     <!-- %1$d: current retry attempt; %2$d: maximum number of retries. -->
     <string name="voice_retrying">Speech recognizer disconnected. Retrying (%1$d/%2$d)…</string>
+    <!-- %1$d: current retry attempt; %2$d: maximum number of retries. -->
+    <string name="voice_retrying_busy">Speech recognizer is busy. Retrying (%1$d/%2$d)…</string>
     <string name="voice_in_call">You\'re on a call with Muse. Hang up first.</string>
     <string name="voice_call_ending">The call is ending…</string>
     <string name="voice_permission">Microphone access was not granted.</string>

@@ -154,6 +154,7 @@
     <string name="voice_recording">正在聆聽…</string>
     <string name="voice_grace_waiting">即將自動傳送… 你可以繼續說話。</string>
     <string name="voice_retrying">語音辨識已中斷連線，正在重試（%1$d/%2$d）…</string>
+    <string name="voice_retrying_busy">語音辨識忙碌中，正在重試（%1$d/%2$d）…</string>
     <string name="voice_in_call">你正在與 Muse 通話，請先掛斷。</string>
     <string name="voice_call_ending">正在結束通話…</string>
     <string name="voice_permission">沒有取得麥克風權限。</string>

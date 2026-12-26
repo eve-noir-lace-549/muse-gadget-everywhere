@@ -50,6 +50,8 @@ class VoiceActivity : Activity(), RecognitionListener {
     private var pendingGraceSend: Runnable? = null
     private var pendingContinuationStart: Runnable? = null
     private var pendingRetry: Runnable? = null
+    private var pendingStartGap: Runnable? = null
+    private var pendingStartHoldsWakeWord = false
 
     private lateinit var transcript: EditText
     private lateinit var status: TextView
@@ -114,14 +116,15 @@ class VoiceActivity : Activity(), RecognitionListener {
         content.addView(sendButton)
         content.addView(Ui.secondaryButton(this, getString(R.string.voice_local_action)).apply {
             setOnClickListener {
-                val hadPendingRetry = pendingRetry != null
+                val heldWakeWord = hasPausedWakeWordForPending()
                 cancelPendingTimers()
                 session.cancel()
                 if (listening) {
                     invalidateRecognizer()
                     recognizer?.cancel()
+                    session.markRecognizerEnded(SystemClock.elapsedRealtime())
                     ended()
-                } else if (hadPendingRetry) {
+                } else if (heldWakeWord) {
                     ended()
                 }
                 giveUpStart()
@@ -158,8 +161,10 @@ class VoiceActivity : Activity(), RecognitionListener {
             autoListenPending = false
             intent?.removeExtra(EXTRA_AUTO_LISTEN)
             if (VoiceLoop.enabled(this)) {
+                val heldWakeWord = hasPausedWakeWordForPending()
                 cancelPendingTimers()
                 session.cancel()
+                if (heldWakeWord) ended()
                 sendSeq++
                 sendButton.isEnabled = true
                 transcript.setText("")
@@ -172,13 +177,16 @@ class VoiceActivity : Activity(), RecognitionListener {
             finishGraceImmediately()
             return
         }
-        val wasRetrying = pendingRetry != null
-        if (waiting || starting || wasRetrying) {
+        val wasWaitingGap = pendingStartGap != null
+        val heldWakeWord = hasPausedWakeWordForPending()
+        if (waiting || starting || heldWakeWord || wasWaitingGap) {
             cancelPendingTimers()
             session.cancel()
             giveUpStart()
-            if (wasRetrying) {
+            if (heldWakeWord) {
                 ended()
+                status.text = ready
+            } else if (wasWaitingGap) {
                 status.text = ready
             }
             return
@@ -202,14 +210,15 @@ class VoiceActivity : Activity(), RecognitionListener {
         status.setText(R.string.voice_review)
     }
     private fun sendTranscript(auto: Boolean) {
-        val hadPendingRetry = pendingRetry != null
+        val heldWakeWord = hasPausedWakeWordForPending()
         cancelPendingTimers()
         session.cancel()
         if (listening) {
             invalidateRecognizer()
             recognizer?.cancel()
+            session.markRecognizerEnded(SystemClock.elapsedRealtime())
             ended()
-        } else if (hadPendingRetry) {
+        } else if (heldWakeWord) {
             ended()
         }
         val text = transcript.text.toString().trim()
@@ -239,7 +248,12 @@ class VoiceActivity : Activity(), RecognitionListener {
         session.cancel()
         giveUpStart()
         invalidateRecognizer()
-        recognizer?.cancel()
+        if (listening) {
+            recognizer?.cancel()
+            session.markRecognizerEnded(SystemClock.elapsedRealtime())
+        } else {
+            recognizer?.cancel()
+        }
         ended()
         VoiceLoop.disarm()
         finish()
@@ -264,8 +278,17 @@ class VoiceActivity : Activity(), RecognitionListener {
             status.setText(R.string.voice_unavailable)
             return
         }
+        val hadHeldWakeWord = hasPausedWakeWordForPending()
         cancelPendingTimers()
         if (!isRetry) session.beginNewListen()
+        val gapMs = session.remainingStartGapMs(SystemClock.elapsedRealtime())
+        if (gapMs > 0L) {
+            scheduleStartAfterGap(gapMs, holdsWakeWord = isRetry || hadHeldWakeWord)
+            return
+        }
+        beginListeningNow()
+    }
+    private fun beginListeningNow() {
         starting = true
         WakeWord.pause(WakeWord.SPEECH_SCREEN) { free ->
             starting = false
@@ -281,6 +304,29 @@ class VoiceActivity : Activity(), RecognitionListener {
             }
             if (!listening) WakeWord.resume(WakeWord.SPEECH_SCREEN)
         }
+    }
+    private fun scheduleStartAfterGap(delayMs: Long, holdsWakeWord: Boolean) {
+        cancelStartGapTimer()
+        pendingStartHoldsWakeWord = holdsWakeWord
+        val startRunnable = Runnable {
+            pendingStartGap = null
+            val heldWakeWord = pendingStartHoldsWakeWord
+            pendingStartHoldsWakeWord = false
+            if (isFinishing || isDestroyed || !session.listenRequested) {
+                if (heldWakeWord) ended()
+                return@Runnable
+            }
+            if (listening || busyWithCall()) {
+                if (heldWakeWord) {
+                    if (!waiting) session.cancel()
+                    WakeWord.resume(WakeWord.SPEECH_SCREEN)
+                }
+                return@Runnable
+            }
+            beginListeningNow()
+        }
+        pendingStartGap = startRunnable
+        mainHandler.postDelayed(startRunnable, delayMs)
     }
     /** A call has the microphone, and Android would take it away from the call. One that is only ending is waited for. */
     private fun busyWithCall(): Boolean {
@@ -338,10 +384,16 @@ class VoiceActivity : Activity(), RecognitionListener {
                     putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, VoiceInputSession.MIN_SPEECH_LENGTH_MS)
                 }
             }
+    private fun destroyRecognizer() {
+        invalidateRecognizer()
+        recognizer?.destroy()
+        recognizer = null
+        recognizerOffline = null
+    }
     private fun recognize() {
         try {
+            destroyRecognizer()
             val token = invalidateRecognizer()
-            recognizer?.destroy()
             val instance = createRecognizer()
             recognizer = instance
             instance.setRecognitionListener(listenerFor(token))
@@ -349,6 +401,8 @@ class VoiceActivity : Activity(), RecognitionListener {
             listening = true
             status.setText(R.string.voice_recording)
         } catch (_: Exception) {
+            destroyRecognizer()
+            session.markRecognizerEnded(SystemClock.elapsedRealtime())
             session.cancel()
             listening = false
             status.setText(R.string.voice_unavailable)
@@ -364,6 +418,10 @@ class VoiceActivity : Activity(), RecognitionListener {
         pendingGraceSend = graceRunnable
         mainHandler.postDelayed(graceRunnable, VoiceInputSession.GRACE_PERIOD_MS)
 
+        // Cancel any lingering recognizer state immediately so teardown overlaps with the cooldown gap.
+        invalidateRecognizer()
+        recognizer?.cancel()
+
         val continuationRunnable = Runnable {
             pendingContinuationStart = null
             if (isFinishing || isDestroyed || !session.inGracePeriod) return@Runnable
@@ -376,23 +434,30 @@ class VoiceActivity : Activity(), RecognitionListener {
                 val useOffline = offline.isChecked && Build.VERSION.SDK_INT >= 31
                 val existing = recognizer
                 val instance = if (existing != null && recognizerOffline == useOffline) {
+                    existing.cancel()
                     existing
                 } else {
                     existing?.destroy()
+                    recognizer = null
+                    recognizerOffline = null
                     createRecognizer().also { recognizer = it }
                 }
                 instance.setRecognitionListener(listenerFor(token))
                 instance.startListening(buildRecognitionIntent(autoSendEnabled = true))
+                session.onContinuationStarted(SystemClock.elapsedRealtime())
                 listening = true
             } catch (_: Exception) {
                 // Keep pendingGraceSend running so the already-captured transcript still auto-sends.
+                session.markRecognizerEnded(SystemClock.elapsedRealtime())
                 ended()
             }
         }
         pendingContinuationStart = continuationRunnable
-        mainHandler.post(continuationRunnable)
+        val delayMs = session.remainingStartGapMs(SystemClock.elapsedRealtime())
+        if (delayMs > 0L) mainHandler.postDelayed(continuationRunnable, delayMs)
+        else mainHandler.post(continuationRunnable)
     }
-    private fun scheduleRetry() {
+    private fun scheduleRetry(delayMs: Long) {
         cancelRetryTimer()
         val retryRunnable = Runnable {
             pendingRetry = null
@@ -403,8 +468,10 @@ class VoiceActivity : Activity(), RecognitionListener {
             startListening(isRetry = true)
         }
         pendingRetry = retryRunnable
-        mainHandler.postDelayed(retryRunnable, VoiceInputSession.RETRY_DELAY_MS)
+        mainHandler.postDelayed(retryRunnable, delayMs)
     }
+    private fun hasPausedWakeWordForPending(): Boolean =
+        pendingRetry != null || (pendingStartGap != null && pendingStartHoldsWakeWord)
     private fun cancelGraceTimers() {
         pendingGraceSend?.let { mainHandler.removeCallbacks(it) }
         pendingGraceSend = null
@@ -415,14 +482,23 @@ class VoiceActivity : Activity(), RecognitionListener {
         pendingRetry?.let { mainHandler.removeCallbacks(it) }
         pendingRetry = null
     }
+    private fun cancelStartGapTimer() {
+        pendingStartGap?.let { mainHandler.removeCallbacks(it) }
+        pendingStartGap = null
+        pendingStartHoldsWakeWord = false
+    }
     private fun cancelPendingTimers() {
         cancelGraceTimers()
         cancelRetryTimer()
+        cancelStartGapTimer()
     }
     private fun cancelContinuationRecognizer() {
         cancelGraceTimers()
         invalidateRecognizer()
-        if (listening) recognizer?.cancel()
+        if (listening) {
+            recognizer?.cancel()
+            session.markRecognizerEnded(SystemClock.elapsedRealtime())
+        }
         ended()
     }
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
@@ -463,34 +539,40 @@ class VoiceActivity : Activity(), RecognitionListener {
         update.displayText?.let { transcript.setText(it) }
     }
     override fun onError(error: Int) {
-        when (val action = session.onError(error, autoSendEnabled = VoiceLoop.enabled(this))) {
+        when (val action = session.onError(error, autoSendEnabled = VoiceLoop.enabled(this), nowMs = SystemClock.elapsedRealtime())) {
             is VoiceInputSession.ErrorAction.Retry -> {
                 listening = false
-                invalidateRecognizer()
-                recognizer?.destroy()
-                recognizer = null
-                recognizerOffline = null
-                status.text = getString(R.string.voice_retrying, action.attempt, action.maxRetries)
-                scheduleRetry()
+                destroyRecognizer()
+                val statusRes = if (action.error == VoiceInputSession.ERROR_RECOGNIZER_BUSY) {
+                    R.string.voice_retrying_busy
+                } else {
+                    R.string.voice_retrying
+                }
+                status.text = getString(statusRes, action.attempt, action.maxRetries)
+                scheduleRetry(action.delayMs)
             }
             VoiceInputSession.ErrorAction.IgnoreDuringGrace -> {
                 // Continuation listener failed during the grace window; let the grace timer send accumulated text.
+                if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
             }
             is VoiceInputSession.ErrorAction.FinishWithAccumulated -> {
                 cancelGraceTimers()
+                if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
                 transcript.setText(action.text)
                 sendTranscript(auto = true)
             }
             is VoiceInputSession.ErrorAction.ReviewAccumulated -> {
                 cancelGraceTimers()
+                if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
                 transcript.setText(action.text)
                 status.setText(R.string.voice_review)
             }
             is VoiceInputSession.ErrorAction.ShowError -> {
                 cancelPendingTimers()
+                if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
                 status.text = getString(R.string.voice_error, action.error)
             }
@@ -515,15 +597,18 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onEndOfSpeech() {}
     override fun onEvent(type: Int, params: Bundle?) {}
     override fun onPause() {
-        val hadPendingRetry = pendingRetry != null
+        val heldWakeWord = hasPausedWakeWordForPending()
         val wasInGrace = session.inGracePeriod
         cancelPendingTimers()
         session.cancel()
         if (wasInGrace) {
             invalidateRecognizer()
-            if (listening) recognizer?.cancel()
+            if (listening) {
+                recognizer?.cancel()
+                session.markRecognizerEnded(SystemClock.elapsedRealtime())
+            }
             ended()
-        } else if (hadPendingRetry) {
+        } else if (heldWakeWord) {
             ended()
         }
         giveUpStart()
@@ -535,7 +620,12 @@ class VoiceActivity : Activity(), RecognitionListener {
         session.cancel()
         giveUpStart()
         invalidateRecognizer()
-        recognizer?.cancel()
+        if (listening) {
+            recognizer?.cancel()
+            session.markRecognizerEnded(SystemClock.elapsedRealtime())
+        } else {
+            recognizer?.cancel()
+        }
         ended()
         super.onStop()
     }

@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Pure JVM tests for voice input grace-period merging and error-11 auto-retry logic. */
+/** Pure JVM tests for voice input grace-period merging, recognizer start gap, and error 8 / 11 auto-retry logic. */
 class VoiceInputSessionTest {
     @Test fun normalizeSessionIdReturnsNullWhenBlankAndTrimsValidIds() {
         assertNull(VoiceInputSession.normalizeSessionId(null))
@@ -191,27 +191,77 @@ class VoiceInputSessionTest {
         s.beginNewListen()
 
         assertEquals(
-            VoiceInputSession.ErrorAction.Retry(attempt = 1, maxRetries = 2),
-            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false),
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
+                attempt = 1,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
+            ),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false, nowMs = 1000L),
         )
         assertEquals(
-            VoiceInputSession.ErrorAction.Retry(attempt = 2, maxRetries = 2),
-            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false),
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
+                attempt = 2,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
+            ),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false, nowMs = 1600L),
         )
         // Third consecutive error 11 must stop retrying and show the error.
         assertEquals(
             VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_SERVER_DISCONNECTED),
-            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = false, nowMs = 2200L),
         )
         assertFalse(s.listenRequested)
         assertEquals(0, s.retryCount)
     }
 
-    @Test fun error11DoesNotRetryWhenNotRequestedOrUserStopped() {
+    @Test fun error8RetriesWithLongerDelayAndSharesMaxTwoRetryBudgetWithError11() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 1,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_BUSY_DELAY_MS,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 1000L),
+        )
+        assertEquals(1200L, VoiceInputSession.RETRY_BUSY_DELAY_MS)
+        assertEquals(600L, VoiceInputSession.RETRY_DELAY_MS)
+
+        // Second retry can be error 11 and consumes the same max-2 budget.
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
+                attempt = 2,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
+            ),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true, nowMs = 2200L),
+        )
+
+        // Third error (8) stops retrying and shows the error.
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_RECOGNIZER_BUSY),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 2800L),
+        )
+        assertFalse(s.listenRequested)
+        assertEquals(0, s.retryCount)
+    }
+
+    @Test fun error8And11DoNotRetryWhenNotRequestedOrUserStopped() {
         val idle = VoiceInputSession()
         assertEquals(
             VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_SERVER_DISCONNECTED),
             idle.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_RECOGNIZER_BUSY),
+            idle.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true),
         )
 
         val stopped = VoiceInputSession()
@@ -221,6 +271,71 @@ class VoiceInputSessionTest {
             VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_SERVER_DISCONNECTED),
             stopped.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
         )
+
+        val stoppedBusy = VoiceInputSession()
+        stoppedBusy.beginNewListen()
+        stoppedBusy.markUserStopped()
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_RECOGNIZER_BUSY),
+            stoppedBusy.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true),
+        )
+    }
+
+    @Test fun error8DuringGraceIsIgnoredSoGraceTimerStillSends() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+        s.onFinalResult("おはよう", autoSendEnabled = true, nowMs = 1000L)
+
+        assertEquals(
+            VoiceInputSession.ErrorAction.IgnoreDuringGrace,
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 1450L),
+        )
+        assertTrue(s.inGracePeriod)
+        assertEquals("おはよう", s.onGraceExpired())
+    }
+
+    @Test fun minimumRecognizerGapEnforcedAfterEndErrorAndSurvivesCancel() {
+        val s = VoiceInputSession()
+        // Fresh session has no prior end timestamp -> zero delay.
+        assertEquals(0L, s.remainingStartGapMs(1000L))
+
+        // After final result, enforces 400ms gap even across cancel/beginNewListen.
+        s.beginNewListen()
+        s.onFinalResult("hello", autoSendEnabled = false, nowMs = 1000L)
+        assertEquals(400L, s.remainingStartGapMs(1000L))
+        assertEquals(250L, s.remainingStartGapMs(1150L))
+        assertEquals(0L, s.remainingStartGapMs(1400L))
+
+        // After an error, enforces 400ms gap for the next listen attempt.
+        s.beginNewListen()
+        s.onError(7, autoSendEnabled = false, nowMs = 2000L)
+        s.beginNewListen()
+        assertEquals(300L, s.remainingStartGapMs(2100L))
+        assertEquals(0L, s.remainingStartGapMs(2400L))
+
+        // Explicit markRecognizerEnded (e.g. manual cancel) also updates the cooldown.
+        s.markRecognizerEnded(3000L)
+        s.cancel()
+        assertEquals(150L, s.remainingStartGapMs(3250L))
+        assertEquals(0L, s.remainingStartGapMs(3500L))
+    }
+
+    @Test fun delayedContinuationStartResetsRmsWarmupReference() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+        s.onFinalResult("電気をつけて", autoSendEnabled = true, nowMs = 1000L)
+        // Continuation starts after the 400ms recognizer cooldown gap.
+        s.onContinuationStarted(1400L)
+
+        // Pop 50ms after continuation mic opens (< 150ms warmup) does not cancel grace.
+        assertFalse(s.onRmsChanged(8.0f, nowMs = 1450L))
+        assertFalse(s.onRmsChanged(8.0f, nowMs = 1500L))
+        assertTrue(s.inGracePeriod)
+
+        // Sustained speech after warmup cancels grace.
+        assertFalse(s.onRmsChanged(6.0f, nowMs = 1560L))
+        assertTrue(s.onRmsChanged(6.5f, nowMs = 1600L))
+        assertFalse(s.inGracePeriod)
     }
 
     @Test fun error7DoesNotAutoRetry() {
@@ -237,7 +352,12 @@ class VoiceInputSessionTest {
         val s = VoiceInputSession()
         s.beginNewListen()
         assertEquals(
-            VoiceInputSession.ErrorAction.Retry(1, 2),
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
+                attempt = 1,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
+            ),
             s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
         )
         s.onFinalResult("テスト", autoSendEnabled = true, nowMs = 1000L)
