@@ -104,6 +104,9 @@
     <string name="settings_calls">Voice calls</string>
     <string name="settings_calls_help">Full duplex lets Muse hear you while it speaks. Use headphones, or Muse may hear itself.</string>
     <string name="call_full_duplex">Full duplex (use headphones)</string>
+    <!-- SettingsActivity: the Voice input section. -->
+    <string name="settings_voice">Voice input</string>
+    <string name="settings_voice_help">When enabled, “Speak to your device” sends the final transcript to Muse automatically and listens again after the reply audio finishes.</string>
     <!-- GadgetService notification: connected. -->
     <string name="notif_connected">Connected to your Muse</string>
     <!-- Hey Muse: the switch, its notification, the sign on a TV and the notice after it stopped. -->
@@ -190,6 +193,7 @@
     <string name="voice_title">Speak to your device</string>
     <string name="voice_help">Tap Listen to start the microphone. Review the transcript before sending it to Muse in the main chat. Local actions work without Muse.</string>
     <string name="voice_offline">Use on-device recognition only</string>
+    <string name="voice_auto_send">Auto-send transcript</string>
     <string name="voice_local_ready">On-device speech recognition is available.</string>
     <string name="voice_engine_online">The installed speech engine may process audio online. On-device recognition is unavailable.</string>
     <string name="voice_transcript">Transcript or typed message</string>
@@ -201,6 +205,8 @@
     <string name="voice_send">Send to Muse</string>
     <!-- short: button label -->
     <string name="voice_local_action">Run local voice action</string>
+    <!-- short: button label -->
+    <string name="voice_cancel_close">Cancel &amp; close</string>
     <!-- Keep only the command words as they are, because the app understands just these: pause / resume / stop,
          暫停 / 繼續 / 停止 and scene. Translate "or" and the rest of the sentence. -->
     <string name="voice_local_commands">Local commands: pause / resume / stop, 暫停 / 繼續 / 停止, or scene NAME.</string>

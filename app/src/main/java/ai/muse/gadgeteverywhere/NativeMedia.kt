@@ -74,7 +74,10 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     init {
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
-                if (state == Player.STATE_ENDED) emit("media.ended", status())
+                if (state == Player.STATE_ENDED) {
+                    emit("media.ended", status())
+                    VoiceLoop.onMediaEnded(context, mediaJob)
+                }
                 GadgetService.playbackActive(player.playWhenReady && state != Player.STATE_ENDED && state != Player.STATE_IDLE)
                 mediaChanged()
             }
@@ -86,6 +89,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             override fun onPlayerError(error: PlaybackException) {
                 mediaError = error.errorCodeName
                 emit("media.error", JSONObject().put("job_id", mediaJob).put("error", mediaError))
+                VoiceLoop.onMediaAborted(mediaJob)
             }
         })
         startEngine()
@@ -140,6 +144,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         mediaJob = UUID.randomUUID().toString()
         mediaError = null
         startPlaying { player.setMediaItems(items); player.prepare() }
+        VoiceLoop.onMediaPlay(context, mediaJob)
         return status().put("dispatch", "accepted")
     }
 
@@ -158,7 +163,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         when (params.getString("action")) {
             "pause" -> player.pause()
             "resume" -> { require(player.mediaItemCount > 0) { "no media loaded" }; startPlaying {} }
-            "stop" -> { player.stop(); player.clearMediaItems() }
+            "stop" -> { VoiceLoop.onMediaAborted(mediaJob); player.stop(); player.clearMediaItems() }
             "next" -> { require(player.hasNextMediaItem()) { "no next item" }; player.seekToNextMediaItem() }
             "previous" -> { require(player.hasPreviousMediaItem()) { "no previous item" }; player.seekToPreviousMediaItem() }
             "seek" -> {
@@ -241,6 +246,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     }
 
     fun close() {
+        VoiceLoop.disarm()
         waiting = null
         speechJob = ""   // a first sound that comes now pauses nothing
         tts?.stop()

@@ -64,6 +64,8 @@
     <string name="settings_calls">音声通話</string>
     <string name="settings_calls_help">全二重にすると、Muse が話している最中でもこちらの声を聞き取れます。ヘッドホンを使用してください。使用しないと、Muse が自分の声を拾うことがあります。</string>
     <string name="call_full_duplex">全二重（ヘッドホンを使用）</string>
+    <string name="settings_voice">音声入力</string>
+    <string name="settings_voice_help">オンにすると、「デバイスに話しかける」で文字起こしが確定したときに自動で Muse に送信し、返信音声の再生が終わるともう一度聞き取りを開始します。</string>
     <string name="notif_connected">Muse に接続済み</string>
 
     <!-- Hey Muse -->
@@ -137,6 +139,7 @@
     <string name="voice_title">デバイスに話しかける</string>
     <string name="voice_help">「聞き取り開始」をタップするとマイクがオンになります。メインのチャットで Muse に送信する前に、文字起こしを確認してください。ローカルコマンドは Muse がなくても使えます。</string>
     <string name="voice_offline">オンデバイス認識のみを使用</string>
+    <string name="voice_auto_send">文字起こしを自動送信</string>
     <string name="voice_local_ready">オンデバイスの音声認識を使用できます。</string>
     <string name="voice_engine_online">インストールされている音声認識エンジンは、音声をオンラインで処理する場合があります。オンデバイス認識は使用できません。</string>
     <string name="voice_transcript">文字起こし、または入力したメッセージ</string>
@@ -144,6 +147,7 @@
     <string name="voice_stop">聞き取り終了</string>
     <string name="voice_send">Muse に送信</string>
     <string name="voice_local_action">ローカルコマンドを実行</string>
+    <string name="voice_cancel_close">キャンセルして閉じる</string>
     <string name="voice_local_commands">ローカルコマンド：pause / resume / stop、暫停 / 繼續 / 停止、または scene に続けてシーン ID。</string>
     <string name="voice_unavailable">音声認識を使用できません。音声認識エンジンをインストールするか、設定してください。</string>
     <string name="voice_recording">聞き取り中…</string>

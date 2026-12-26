@@ -64,6 +64,8 @@
     <string name="settings_calls">語音通話</string>
     <string name="settings_calls_help">全雙工可讓 Muse 在說話時也聽得到你。請使用耳機，否則 Muse 可能會聽到自己的聲音。</string>
     <string name="call_full_duplex">全雙工（請使用耳機）</string>
+    <string name="settings_voice">語音輸入</string>
+    <string name="settings_voice_help">開啟後，「對裝置說話」會在轉錄文字完成時自動傳送給 Muse，並在回覆音訊播放結束後再次開始聆聽。</string>
     <string name="notif_connected">已連線到你的 Muse</string>
 
     <!-- Hey Muse -->
@@ -137,6 +139,7 @@
     <string name="voice_title">對裝置說話</string>
     <string name="voice_help">輕觸「聆聽」即可開啟麥克風。傳送到 Muse 的主要對話前，請先確認轉錄文字。本機指令不需要 Muse 也能執行。</string>
     <string name="voice_offline">只使用裝置端辨識</string>
+    <string name="voice_auto_send">自動傳送轉錄文字</string>
     <string name="voice_local_ready">可以使用裝置端語音辨識。</string>
     <string name="voice_engine_online">已安裝的語音引擎可能會在線上處理音訊。無法使用裝置端辨識。</string>
     <string name="voice_transcript">轉錄文字或輸入的訊息</string>
@@ -144,6 +147,7 @@
     <string name="voice_stop">結束聆聽</string>
     <string name="voice_send">傳送給 Muse</string>
     <string name="voice_local_action">執行本機指令</string>
+    <string name="voice_cancel_close">取消並關閉</string>
     <string name="voice_local_commands">本機指令：pause / resume / stop、暫停 / 繼續 / 停止，或 scene 加上場景 ID。</string>
     <string name="voice_unavailable">無法使用語音辨識。請安裝或設定語音引擎。</string>
     <string name="voice_recording">正在聆聽…</string>

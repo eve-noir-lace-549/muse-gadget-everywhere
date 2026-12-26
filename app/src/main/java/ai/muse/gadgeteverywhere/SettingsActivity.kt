@@ -133,6 +133,8 @@ class SettingsActivity : Activity() {
         section(R.string.settings_calls, R.string.settings_calls_help)
         toggle("call_full_duplex", R.string.call_full_duplex)
         toggle(IncomingCall.BLOCKED, R.string.incoming_block)
+        section(R.string.settings_voice, R.string.settings_voice_help)
+        toggle(VoiceLoop.SETTING, R.string.voice_auto_send)
         wakeSection = section(R.string.settings_wake, R.string.settings_wake_help).apply { tag = "wake_section" }
         wakePanel = group
         addWakeViews(group)
@@ -182,6 +184,7 @@ class SettingsActivity : Activity() {
                         val unchanged = AppSettings.same(result, stored)
                         try {
                             AppSettings.write(this@SettingsActivity, result)
+                            if (!result.optBoolean(VoiceLoop.SETTING, false)) VoiceLoop.disarm()
                             if (!unchanged) GadgetService.stop(this@SettingsActivity)
                             keyHint.visibility = android.view.View.GONE
                             Toast.makeText(this@SettingsActivity, if (unchanged) R.string.settings_saved_unchanged else R.string.settings_saved, Toast.LENGTH_LONG).show()

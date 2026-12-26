@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
@@ -16,10 +17,16 @@ import org.json.JSONObject
 
 /** User-initiated speech input, with explicit local processing and send actions. */
 class VoiceActivity : Activity(), RecognitionListener {
+    companion object {
+        const val EXTRA_AUTO_LISTEN = "auto_listen"
+    }
+
     private var recognizer: SpeechRecognizer? = null
     private lateinit var transcript: EditText
     private lateinit var status: TextView
     private lateinit var offline: CheckBox
+    private lateinit var autoSend: CheckBox
+    private lateinit var sendButton: Button
     /** What [status] says before anything is pressed. */
     private lateinit var ready: String
     private var listening = false
@@ -27,6 +34,8 @@ class VoiceActivity : Activity(), RecognitionListener {
     private var waiting = false
     /** After that, or at once without a call: Hey Muse is letting go of the microphone. */
     private var starting = false
+    private var autoListenPending = false
+    private var sendSeq = 0
     private val callChanged: () -> Unit = { if (!callEnding()) { awaitCallEnd(false); startListening() } }
 
     override fun onCreate(state: Bundle?) {
@@ -42,6 +51,14 @@ class VoiceActivity : Activity(), RecognitionListener {
             isEnabled = localAvailable
         }
         content.addView(offline)
+        autoSend = CheckBox(this).apply {
+            tag = VoiceLoop.SETTING
+            text = getString(R.string.voice_auto_send)
+            setTextColor(getColor(R.color.ink))
+            isChecked = VoiceLoop.enabled(this@VoiceActivity)
+            setOnClickListener { VoiceLoop.setEnabled(this@VoiceActivity, isChecked) }
+        }
+        content.addView(autoSend)
         ready = getString(if (localAvailable) R.string.voice_local_ready else R.string.voice_engine_online)
         status = Ui.bodyText(this).apply { text = ready }
         content.addView(status)
@@ -54,26 +71,14 @@ class VoiceActivity : Activity(), RecognitionListener {
         val listen = Ui.primaryButton(this, getString(R.string.voice_listen)).apply { setOnClickListener { startListening() } }
         content.addView(listen)
         content.addView(Ui.secondaryButton(this, getString(R.string.voice_stop)).apply { setOnClickListener { if (waiting || starting) giveUpStart() else recognizer?.stopListening() } })
-        content.addView(Ui.primaryButton(this, getString(R.string.voice_send)).apply {
-            setOnClickListener {
-                val text = transcript.text.toString().trim()
-                if (text.isNotEmpty()) {
-                    giveUpStart()
-                    isEnabled = false
-                    status.setText(R.string.chat_answering)
-                    DeviceBridge.current?.emit("voice.text", JSONObject().put("text", forScenes(text)))
-                    ChatClient.send(this@VoiceActivity, text, null, null) { result ->
-                        isEnabled = true
-                        if (isDestroyed) return@send
-                        status.text = if (result.optBoolean("ok")) ChatClient.replyText(result).ifBlank { getString(R.string.chat_no_reply) }
-                                      else getString(R.string.chat_failed, ErrorText.safe(this@VoiceActivity, result.optString("error", getString(R.string.err_no_detail))))
-                    }
-                }
-            }
-        })
+        sendButton = Ui.primaryButton(this, getString(R.string.voice_send)).apply {
+            setOnClickListener { sendTranscript(auto = false) }
+        }
+        content.addView(sendButton)
         content.addView(Ui.secondaryButton(this, getString(R.string.voice_local_action)).apply {
             setOnClickListener {
                 giveUpStart()
+                VoiceLoop.disarm()
                 val text = transcript.text.toString().trim().lowercase()
                 val action = mapOf("pause" to "pause", "暫停" to "pause", "resume" to "resume", "繼續" to "resume", "stop" to "stop", "停止" to "stop")[text]
                 if (action != null) LocalClient.execute(this@VoiceActivity, "media.control", JSONObject().put("action", action)) { status.text = it.toString(2) }
@@ -82,8 +87,66 @@ class VoiceActivity : Activity(), RecognitionListener {
                 } else status.setText(R.string.voice_local_commands)
             }
         })
+        content.addView(Ui.secondaryButton(this, getString(R.string.voice_cancel_close)).apply {
+            tag = "voice_cancel_close"
+            setOnClickListener { cancelAndClose() }
+        })
         setContentView(scroll)
         listen.requestFocus()   // with a remote; the text field above it is for corrections
+        if (state == null && intent?.getBooleanExtra(EXTRA_AUTO_LISTEN, false) == true) {
+            autoListenPending = true
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_LISTEN, false)) {
+            autoListenPending = true
+        }
+    }
+    override fun onResume() {
+        super.onResume()
+        autoSend.isChecked = VoiceLoop.enabled(this)
+        if (autoListenPending) {
+            autoListenPending = false
+            intent?.removeExtra(EXTRA_AUTO_LISTEN)
+            if (VoiceLoop.enabled(this)) {
+                sendSeq++
+                sendButton.isEnabled = true
+                transcript.setText("")
+                startListening()
+            }
+        }
+    }
+    private fun sendTranscript(auto: Boolean) {
+        val text = transcript.text.toString().trim()
+        if (text.isEmpty()) return
+        giveUpStart()
+        val seq = ++sendSeq
+        val loopToken = if (auto && VoiceLoop.enabled(this)) VoiceLoop.arm() else {
+            VoiceLoop.disarm()
+            null
+        }
+        sendButton.isEnabled = false
+        status.setText(R.string.chat_answering)
+        DeviceBridge.current?.emit("voice.text", JSONObject().put("text", forScenes(text)))
+        ChatClient.send(this@VoiceActivity, text, null, null) { result ->
+            val ok = result.optBoolean("ok")
+            if (loopToken != null) VoiceLoop.onSendFinished(loopToken, ok)
+            if (isDestroyed || seq != sendSeq) return@send
+            sendButton.isEnabled = true
+            if (listening) return@send
+            status.text = if (ok) ChatClient.replyText(result).ifBlank { getString(R.string.chat_no_reply) }
+                          else getString(R.string.chat_failed, ErrorText.safe(this@VoiceActivity, result.optString("error", getString(R.string.err_no_detail))))
+        }
+    }
+    private fun cancelAndClose() {
+        autoListenPending = false
+        giveUpStart()
+        recognizer?.cancel()
+        ended()
+        VoiceLoop.disarm()
+        finish()
     }
     private fun startListening() {
         if (listening || busyWithCall()) return
@@ -147,8 +210,13 @@ class VoiceActivity : Activity(), RecognitionListener {
     private fun ended() { listening = false; WakeWord.resume(WakeWord.SPEECH_SCREEN) }
     override fun onResults(results: Bundle) {
         ended()
-        transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty())
-        status.setText(R.string.voice_review)
+        val text = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+        transcript.setText(text)
+        if (VoiceLoop.enabled(this) && text.trim().isNotEmpty()) {
+            sendTranscript(auto = true)
+        } else {
+            status.setText(R.string.voice_review)
+        }
     }
     override fun onPartialResults(results: Bundle) { transcript.setText(results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()) }
     override fun onError(error: Int) { ended(); status.text = getString(R.string.voice_error, error) }
@@ -161,7 +229,11 @@ class VoiceActivity : Activity(), RecognitionListener {
     override fun onPause() { giveUpStart(); super.onPause() }
     /** Gives up again, because a press can still arrive between the two. */
     override fun onStop() { giveUpStart(); recognizer?.cancel(); ended(); super.onStop() }
-    override fun onDestroy() { recognizer?.destroy(); super.onDestroy() }
+    override fun onDestroy() {
+        if (isFinishing) VoiceLoop.disarm()
+        recognizer?.destroy()
+        super.onDestroy()
+    }
 
     /** Scenes can answer a sent message at once, before Muse does. An event carries at most 8 KiB, and here up to 6 bytes a character. */
     private fun forScenes(text: String) = text.take(1000).let { if (it.last().isHighSurrogate()) it.dropLast(1) else it }
