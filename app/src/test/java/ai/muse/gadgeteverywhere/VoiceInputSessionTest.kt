@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Pure JVM tests for voice input grace-period merging, recognizer start gap, and error 8 / 11 auto-retry logic. */
+/** Pure JVM tests for voice input grace-period merging, recognizer start gap, error 7 handling, and error 8 / 11 retry logic. */
 class VoiceInputSessionTest {
     @Test fun normalizeSessionIdReturnsNullWhenBlankAndTrimsValidIds() {
         assertNull(VoiceInputSession.normalizeSessionId(null))
@@ -157,7 +157,7 @@ class VoiceInputSessionTest {
         assertEquals("タイマーをセット", s.onGraceExpired())
     }
 
-    @Test fun continuationErrorAfterGraceCancelledSendsAccumulatedTranscript() {
+    @Test fun continuationErrorAfterGraceCancelledSendsAccumulatedOrMergedPartialTranscript() {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("音楽をかけて", autoSendEnabled = true, nowMs = 1000L)
@@ -166,10 +166,26 @@ class VoiceInputSessionTest {
         // No match (7) after false trigger must still deliver accumulated transcript.
         assertEquals(
             VoiceInputSession.ErrorAction.FinishWithAccumulated("音楽をかけて"),
-            s.onError(7, autoSendEnabled = true),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true),
         )
         assertFalse(s.continuationActive)
         assertEquals("", s.accumulatedTranscript)
+
+        // If continuation produced a partial before error 7, preserve and send the merged transcript.
+        s.beginNewListen()
+        s.onFinalResult("明日の天気と", autoSendEnabled = true, nowMs = 2000L)
+        val partial = s.onPartialResult("週末の予定")
+        assertTrue(partial.cancelledGrace)
+        assertEquals("明日の天気と週末の予定", partial.displayText)
+        assertEquals(
+            VoiceInputSession.ErrorAction.FinishWithAccumulated("明日の天気と週末の予定"),
+            s.onError(
+                VoiceInputSession.ERROR_NO_MATCH,
+                autoSendEnabled = true,
+                nowMs = 3000L,
+                currentTranscript = partial.displayText!!,
+            ),
+        )
     }
 
     @Test fun continuationEmptyFinalResultSendsAccumulatedTranscriptNow() {
@@ -217,23 +233,71 @@ class VoiceInputSessionTest {
         assertEquals(0, s.retryCount)
     }
 
-    @Test fun error8RetriesWithLongerDelayAndSharesMaxTwoRetryBudgetWithError11() {
+    @Test fun error8RetriesUpToFourTimesWithGrowingBackoff() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+
+        assertEquals(listOf(1500L, 3000L, 5000L, 8000L), VoiceInputSession.RETRY_BUSY_DELAYS_MS.toList())
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 1,
+                maxRetries = 4,
+                delayMs = 1500L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 1000L),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 2,
+                maxRetries = 4,
+                delayMs = 3000L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 2500L),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 3,
+                maxRetries = 4,
+                delayMs = 5000L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 5500L),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 4,
+                maxRetries = 4,
+                delayMs = 8000L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 10500L),
+        )
+        // Fifth consecutive error 8 stops retrying and shows the error.
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_RECOGNIZER_BUSY),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 18500L),
+        )
+        assertFalse(s.listenRequested)
+        assertEquals(0, s.retryCount)
+        assertEquals(0, s.busyRetryCount)
+    }
+
+    @Test fun error8AndError11ShareSessionMaxFourBudgetWhileKeepingError11CappedAtTwo() {
+        // Error 11 consumes from the shared 4-retry session budget while remaining capped at 2 at 600ms.
         val s = VoiceInputSession()
         s.beginNewListen()
 
         assertEquals(
             VoiceInputSession.ErrorAction.Retry(
-                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
                 attempt = 1,
                 maxRetries = 2,
-                delayMs = VoiceInputSession.RETRY_BUSY_DELAY_MS,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
             ),
-            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 1000L),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true, nowMs = 1000L),
         )
-        assertEquals(1200L, VoiceInputSession.RETRY_BUSY_DELAY_MS)
-        assertEquals(600L, VoiceInputSession.RETRY_DELAY_MS)
-
-        // Second retry can be error 11 and consumes the same max-2 budget.
         assertEquals(
             VoiceInputSession.ErrorAction.Retry(
                 error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
@@ -241,16 +305,55 @@ class VoiceInputSessionTest {
                 maxRetries = 2,
                 delayMs = VoiceInputSession.RETRY_DELAY_MS,
             ),
-            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true, nowMs = 2200L),
+            s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true, nowMs = 1600L),
         )
-
-        // Third error (8) stops retrying and shows the error.
+        // Remaining 2 session slots can still be used by error 8 with its own growing backoff starting at 1.5s.
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 3,
+                maxRetries = 4,
+                delayMs = 1500L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 2200L),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 4,
+                maxRetries = 4,
+                delayMs = 3000L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 3700L),
+        )
+        // Total session budget (4) is now exhausted.
         assertEquals(
             VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_RECOGNIZER_BUSY),
-            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 2800L),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, nowMs = 6700L),
         )
         assertFalse(s.listenRequested)
         assertEquals(0, s.retryCount)
+        assertEquals(0, s.disconnectedRetryCount)
+
+        // Reverse order: 3x error 8 + 1x error 11 exhausts the shared 4-retry session budget.
+        val s2 = VoiceInputSession()
+        s2.beginNewListen()
+        assertEquals(1500L, (s2.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true) as VoiceInputSession.ErrorAction.Retry).delayMs)
+        assertEquals(3000L, (s2.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true) as VoiceInputSession.ErrorAction.Retry).delayMs)
+        assertEquals(5000L, (s2.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true) as VoiceInputSession.ErrorAction.Retry).delayMs)
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_SERVER_DISCONNECTED,
+                attempt = 1,
+                maxRetries = 2,
+                delayMs = VoiceInputSession.RETRY_DELAY_MS,
+            ),
+            s2.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_SERVER_DISCONNECTED),
+            s2.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
+        )
     }
 
     @Test fun error8And11DoNotRetryWhenNotRequestedOrUserStopped() {
@@ -338,14 +441,143 @@ class VoiceInputSessionTest {
         assertFalse(s.inGracePeriod)
     }
 
-    @Test fun error7DoesNotAutoRetry() {
+    @Test fun error7ManualModeKeepsCurrentBehavior() {
         val s = VoiceInputSession()
         s.beginNewListen()
         assertEquals(
-            VoiceInputSession.ErrorAction.ShowError(7),
-            s.onError(7, autoSendEnabled = true),
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = false, currentTranscript = ""),
         )
         assertFalse(s.listenRequested)
+
+        // Even with a non-empty transcript, manual mode (auto-send OFF) does not auto-send on error 7.
+        s.beginNewListen()
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = false, currentTranscript = "partial text"),
+        )
+        assertFalse(s.listenRequested)
+    }
+
+    @Test fun error7WithNonEmptyTranscriptAndAutoSendOnSendsPartial() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+        s.onPartialResult("明日の天気")
+
+        assertEquals(
+            VoiceInputSession.ErrorAction.SendPartial("明日の天気"),
+            s.onError(
+                VoiceInputSession.ERROR_NO_MATCH,
+                autoSendEnabled = true,
+                nowMs = 1000L,
+                currentTranscript = "  明日の天気  ",
+            ),
+        )
+        assertFalse(s.sessionActive)
+        assertFalse(s.listenRequested)
+
+        // Still sends a non-empty partial if user tapped "Finish listening" before error 7 arrived.
+        s.beginNewListen()
+        s.onPartialResult("電気をつけて")
+        s.markUserStopped()
+        assertEquals(
+            VoiceInputSession.ErrorAction.SendPartial("電気をつけて"),
+            s.onError(
+                VoiceInputSession.ERROR_NO_MATCH,
+                autoSendEnabled = true,
+                nowMs = 2000L,
+                currentTranscript = "電気をつけて",
+            ),
+        )
+
+        // Idle/cancelled session must not send stale transcript on stray error 7.
+        val idle = VoiceInputSession()
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            idle.onError(
+                VoiceInputSession.ERROR_NO_MATCH,
+                autoSendEnabled = true,
+                currentTranscript = "stale",
+            ),
+        )
+    }
+
+    @Test fun error7EmptyWithAutoSendArmedRestartsUpToThreeTimesThenStops() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 1, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, nowMs = 1000L, currentTranscript = ""),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 2, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, nowMs = 1800L, currentTranscript = "   "),
+        )
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 3, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, nowMs = 2600L, currentTranscript = ""),
+        )
+        // Fourth consecutive empty error 7 shows the error and stops.
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, nowMs = 3400L, currentTranscript = ""),
+        )
+        assertFalse(s.listenRequested)
+        assertEquals(0, s.emptyNoMatchCount)
+    }
+
+    @Test fun error7EmptyDoesNotRestartWhenIdleOrUserStoppedAndResetsAfterSpeech() {
+        val idle = VoiceInputSession()
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            idle.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = ""),
+        )
+
+        val stopped = VoiceInputSession()
+        stopped.beginNewListen()
+        stopped.markUserStopped()
+        assertEquals(
+            VoiceInputSession.ErrorAction.ShowError(VoiceInputSession.ERROR_NO_MATCH),
+            stopped.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = ""),
+        )
+
+        // A non-empty partial after empty restarts resets the streak and sends on error 7.
+        val s = VoiceInputSession()
+        s.beginNewListen()
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 1, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = ""),
+        )
+        assertEquals(1, s.emptyNoMatchCount)
+        s.onPartialResult("おはよう")
+        assertEquals(0, s.emptyNoMatchCount)
+        assertEquals(
+            VoiceInputSession.ErrorAction.SendPartial("おはよう"),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = "おはよう"),
+        )
+    }
+
+    @Test fun error7EmptyRestartBudgetIsIndependentFromError8RetryBudget() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 1, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = ""),
+        )
+        assertEquals(0, s.retryCount)
+        assertEquals(
+            VoiceInputSession.ErrorAction.Retry(
+                error = VoiceInputSession.ERROR_RECOGNIZER_BUSY,
+                attempt = 1,
+                maxRetries = 4,
+                delayMs = 1500L,
+            ),
+            s.onError(VoiceInputSession.ERROR_RECOGNIZER_BUSY, autoSendEnabled = true, currentTranscript = ""),
+        )
+        assertEquals(1, s.emptyNoMatchCount)
+        assertEquals(1, s.retryCount)
     }
 
     @Test fun cancelClearsGraceAndRetryState() {
@@ -360,6 +592,10 @@ class VoiceInputSessionTest {
             ),
             s.onError(VoiceInputSession.ERROR_SERVER_DISCONNECTED, autoSendEnabled = true),
         )
+        assertEquals(
+            VoiceInputSession.ErrorAction.RestartNoMatch(attempt = 1, maxRestarts = 3, delayMs = 800L),
+            s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true, currentTranscript = ""),
+        )
         s.onFinalResult("テスト", autoSendEnabled = true, nowMs = 1000L)
         assertTrue(s.inGracePeriod)
 
@@ -367,7 +603,11 @@ class VoiceInputSessionTest {
         assertFalse(s.inGracePeriod)
         assertFalse(s.continuationActive)
         assertFalse(s.listenRequested)
+        assertFalse(s.sessionActive)
         assertEquals(0, s.retryCount)
+        assertEquals(0, s.busyRetryCount)
+        assertEquals(0, s.disconnectedRetryCount)
+        assertEquals(0, s.emptyNoMatchCount)
         assertEquals("", s.accumulatedTranscript)
     }
 }

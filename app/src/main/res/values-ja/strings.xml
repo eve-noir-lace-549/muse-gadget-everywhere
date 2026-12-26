@@ -155,6 +155,7 @@
     <string name="voice_grace_waiting">送信待機中… 続けて話せます。</string>
     <string name="voice_retrying">音声認識が切断されました。再試行しています（%1$d/%2$d）…</string>
     <string name="voice_retrying_busy">音声認識が使用中です。再試行しています（%1$d/%2$d）…</string>
+    <string name="voice_retrying_no_match">聞き取れませんでした。もう一度聞き取りを開始します（%1$d/%2$d）…</string>
     <string name="voice_in_call">Muse と通話中です。先に通話を終了してください。</string>
     <string name="voice_call_ending">通話を終了しています…</string>
     <string name="voice_permission">マイクの権限が許可されませんでした。</string>

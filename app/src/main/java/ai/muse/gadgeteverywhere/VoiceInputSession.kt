@@ -3,7 +3,10 @@ package ai.muse.gadgeteverywhere
 /**
  * Pure session logic for [VoiceActivity]:
  * - Auto-send grace period with resumed-speech detection (partial results, beginning of speech, RMS) and transcript merging.
- * - Bounded auto-retry on `SpeechRecognizer.ERROR_RECOGNIZER_BUSY` (8) and `ERROR_SERVER_DISCONNECTED` (11).
+ * - Error 7 (`ERROR_NO_MATCH`) handling when auto-send is ON: sends non-empty partial transcript via the auto-send path,
+ *   or restarts listening after [RETRY_NO_MATCH_DELAY_MS] up to [MAX_EMPTY_NO_MATCH_RESTARTS] consecutive empty retries.
+ * - Bounded auto-retry on `SpeechRecognizer.ERROR_RECOGNIZER_BUSY` (8) with growing backoff (4 retries) and
+ *   `ERROR_SERVER_DISCONNECTED` (11, max 2 retries at 600 ms), sharing the per-session cap of [MAX_RETRIES] (4).
  * - Minimum cooldown gap before starting a recognizer after the previous session ended or errored.
  */
 internal class VoiceInputSession {
@@ -13,12 +16,16 @@ internal class VoiceInputSession {
         const val MIN_SPEECH_LENGTH_MS = 3000L
         const val GRACE_PERIOD_MS = 1200L
         const val RETRY_DELAY_MS = 600L
-        const val RETRY_BUSY_DELAY_MS = 1200L
+        val RETRY_BUSY_DELAYS_MS = longArrayOf(1500L, 3000L, 5000L, 8000L)
+        const val RETRY_NO_MATCH_DELAY_MS = 800L
         const val MIN_RECOGNIZER_GAP_MS = 400L
-        const val MAX_RETRIES = 2
+        const val MAX_RETRIES = 4
+        const val MAX_DISCONNECTED_RETRIES = 2
+        const val MAX_EMPTY_NO_MATCH_RESTARTS = 3
 
-        // Matches SpeechRecognizer.ERROR_RECOGNIZER_BUSY (8) and ERROR_SERVER_DISCONNECTED (11, API 31+);
-        // kept as plain constants for pure JVM tests and minSdk 24.
+        // Matches SpeechRecognizer.ERROR_NO_MATCH (7), ERROR_RECOGNIZER_BUSY (8), and
+        // ERROR_SERVER_DISCONNECTED (11, API 31+); kept as plain constants for pure JVM tests and minSdk 24.
+        const val ERROR_NO_MATCH = 7
         const val ERROR_RECOGNIZER_BUSY = 8
         const val ERROR_SERVER_DISCONNECTED = 11
 
@@ -27,14 +34,18 @@ internal class VoiceInputSession {
         const val RMS_CONSECUTIVE_REQUIRED = 2
         const val RMS_WARMUP_MS = 150L
 
-        /** Returns the retry backoff delay for recoverable recognizer errors, or null when not auto-retried. */
-        fun retryDelayFor(error: Int): Long? = when (error) {
-            ERROR_RECOGNIZER_BUSY -> RETRY_BUSY_DELAY_MS
+        /**
+         * Returns the retry backoff delay for recoverable recognizer errors (`8` / `11`) at 0-based [errorAttempt],
+         * or null when the error is not a recoverable recognizer error.
+         */
+        fun retryDelayFor(error: Int, errorAttempt: Int = 0): Long? = when (error) {
+            ERROR_RECOGNIZER_BUSY -> RETRY_BUSY_DELAYS_MS[errorAttempt.coerceIn(0, RETRY_BUSY_DELAYS_MS.lastIndex)]
             ERROR_SERVER_DISCONNECTED -> RETRY_DELAY_MS
             else -> null
         }
 
-        fun isRecoverableRecognizerError(error: Int): Boolean = retryDelayFor(error) != null
+        fun isRecoverableRecognizerError(error: Int): Boolean =
+            error == ERROR_RECOGNIZER_BUSY || error == ERROR_SERVER_DISCONNECTED
 
         /** Trims a configured destination chat session_id, returning null when blank (main chat). */
         fun normalizeSessionId(raw: String?): String? =
@@ -75,6 +86,10 @@ internal class VoiceInputSession {
     sealed class ErrorAction {
         /** Retry recognition with a fresh recognizer after [delayMs]. */
         data class Retry(val error: Int, val attempt: Int, val maxRetries: Int, val delayMs: Long) : ErrorAction()
+        /** Empty error 7 (`ERROR_NO_MATCH`) while auto-send loop is armed; restart listening after [delayMs]. */
+        data class RestartNoMatch(val attempt: Int, val maxRestarts: Int, val delayMs: Long) : ErrorAction()
+        /** Non-empty transcript on error 7 (`ERROR_NO_MATCH`) while auto-send is ON; send through the normal auto-send path. */
+        data class SendPartial(val text: String) : ErrorAction()
         /** Continuation recognizer failed during the grace window; let the grace timer send accumulated text. */
         object IgnoreDuringGrace : ErrorAction()
         /** Continuation recognizer failed after grace was cancelled; send accumulated text instead of losing it. */
@@ -87,7 +102,15 @@ internal class VoiceInputSession {
 
     var listenRequested: Boolean = false
         private set
+    var sessionActive: Boolean = false
+        private set
     var retryCount: Int = 0
+        private set
+    var busyRetryCount: Int = 0
+        private set
+    var disconnectedRetryCount: Int = 0
+        private set
+    var emptyNoMatchCount: Int = 0
         private set
     var accumulatedTranscript: String = ""
         private set
@@ -124,8 +147,12 @@ internal class VoiceInputSession {
 
     /** Starts a fresh user-initiated or auto-listen recognition turn. */
     fun beginNewListen() {
+        sessionActive = true
         listenRequested = true
         retryCount = 0
+        busyRetryCount = 0
+        disconnectedRetryCount = 0
+        emptyNoMatchCount = 0
         accumulatedTranscript = ""
         inGracePeriod = false
         continuationActive = false
@@ -139,8 +166,12 @@ internal class VoiceInputSession {
 
     /** Cancels all pending session state (manual send, cancel/close, pause/stop, or unchecking auto-send). */
     fun cancel() {
+        sessionActive = false
         listenRequested = false
         retryCount = 0
+        busyRetryCount = 0
+        disconnectedRetryCount = 0
+        emptyNoMatchCount = 0
         accumulatedTranscript = ""
         inGracePeriod = false
         continuationActive = false
@@ -197,6 +228,7 @@ internal class VoiceInputSession {
             val display = if (accumulatedTranscript.isEmpty()) "" else null
             return PartialResult(displayText = display, cancelledGrace = false)
         }
+        emptyNoMatchCount = 0
         val cancelledGrace = if (inGracePeriod) {
             inGracePeriod = false
             resetRms()
@@ -214,6 +246,9 @@ internal class VoiceInputSession {
         val hadAccumulated = accumulatedTranscript.isNotEmpty()
         val merged = mergeTranscripts(accumulatedTranscript, text)
         retryCount = 0
+        busyRetryCount = 0
+        disconnectedRetryCount = 0
+        emptyNoMatchCount = 0
 
         if (!autoSendEnabled) {
             cancel()
@@ -246,21 +281,68 @@ internal class VoiceInputSession {
         return text
     }
 
-    fun onError(error: Int, autoSendEnabled: Boolean, nowMs: Long? = null): ErrorAction {
+    fun onError(
+        error: Int,
+        autoSendEnabled: Boolean,
+        nowMs: Long? = null,
+        currentTranscript: String = "",
+    ): ErrorAction {
         if (nowMs != null) markRecognizerEnded(nowMs)
         if (inGracePeriod) {
             return ErrorAction.IgnoreDuringGrace
         }
+        val trimmedTranscript = currentTranscript.trim()
         if (continuationActive && accumulatedTranscript.isNotEmpty()) {
-            val saved = accumulatedTranscript
+            val saved = if (error == ERROR_NO_MATCH && autoSendEnabled) {
+                trimmedTranscript.ifEmpty { accumulatedTranscript }
+            } else {
+                accumulatedTranscript
+            }
             cancel()
             return if (autoSendEnabled) ErrorAction.FinishWithAccumulated(saved)
                    else ErrorAction.ReviewAccumulated(saved)
         }
-        val delayMs = retryDelayFor(error)
-        if (delayMs != null && listenRequested && retryCount < MAX_RETRIES) {
-            retryCount++
-            return ErrorAction.Retry(error = error, attempt = retryCount, maxRetries = MAX_RETRIES, delayMs = delayMs)
+        if (error == ERROR_NO_MATCH && autoSendEnabled) {
+            if (sessionActive && trimmedTranscript.isNotEmpty()) {
+                cancel()
+                return ErrorAction.SendPartial(trimmedTranscript)
+            }
+            if (listenRequested && emptyNoMatchCount < MAX_EMPTY_NO_MATCH_RESTARTS) {
+                emptyNoMatchCount++
+                return ErrorAction.RestartNoMatch(
+                    attempt = emptyNoMatchCount,
+                    maxRestarts = MAX_EMPTY_NO_MATCH_RESTARTS,
+                    delayMs = RETRY_NO_MATCH_DELAY_MS,
+                )
+            }
+            cancel()
+            return ErrorAction.ShowError(error)
+        }
+        if (listenRequested && retryCount < MAX_RETRIES) {
+            when (error) {
+                ERROR_RECOGNIZER_BUSY -> {
+                    val delayMs = retryDelayFor(error, busyRetryCount)!!
+                    busyRetryCount++
+                    retryCount++
+                    return ErrorAction.Retry(
+                        error = error,
+                        attempt = retryCount,
+                        maxRetries = MAX_RETRIES,
+                        delayMs = delayMs,
+                    )
+                }
+                ERROR_SERVER_DISCONNECTED -> if (disconnectedRetryCount < MAX_DISCONNECTED_RETRIES) {
+                    val delayMs = retryDelayFor(error, disconnectedRetryCount)!!
+                    disconnectedRetryCount++
+                    retryCount++
+                    return ErrorAction.Retry(
+                        error = error,
+                        attempt = disconnectedRetryCount,
+                        maxRetries = MAX_DISCONNECTED_RETRIES,
+                        delayMs = delayMs,
+                    )
+                }
+            }
         }
         cancel()
         return ErrorAction.ShowError(error)

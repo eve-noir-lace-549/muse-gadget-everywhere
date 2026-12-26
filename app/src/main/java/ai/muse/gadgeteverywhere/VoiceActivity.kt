@@ -50,6 +50,7 @@ class VoiceActivity : Activity(), RecognitionListener {
     private var pendingGraceSend: Runnable? = null
     private var pendingContinuationStart: Runnable? = null
     private var pendingRetry: Runnable? = null
+    private var pendingRetryIsNoMatch = false
     private var pendingStartGap: Runnable? = null
     private var pendingStartHoldsWakeWord = false
 
@@ -94,7 +95,16 @@ class VoiceActivity : Activity(), RecognitionListener {
             isChecked = VoiceLoop.enabled(this@VoiceActivity)
             setOnClickListener {
                 VoiceLoop.setEnabled(this@VoiceActivity, isChecked)
-                if (!isChecked && session.inGracePeriod) cancelGraceToReview()
+                if (!isChecked) {
+                    if (session.inGracePeriod) {
+                        cancelGraceToReview()
+                    } else if (pendingRetry != null && pendingRetryIsNoMatch) {
+                        cancelRetryTimer()
+                        session.cancel()
+                        ended()
+                        status.text = ready
+                    }
+                }
             }
         }
         content.addView(autoSend)
@@ -280,7 +290,10 @@ class VoiceActivity : Activity(), RecognitionListener {
         }
         val hadHeldWakeWord = hasPausedWakeWordForPending()
         cancelPendingTimers()
-        if (!isRetry) session.beginNewListen()
+        if (!isRetry) {
+            if (VoiceLoop.enabled(this)) transcript.setText("")
+            session.beginNewListen()
+        }
         val gapMs = session.remainingStartGapMs(SystemClock.elapsedRealtime())
         if (gapMs > 0L) {
             scheduleStartAfterGap(gapMs, holdsWakeWord = isRetry || hadHeldWakeWord)
@@ -457,12 +470,20 @@ class VoiceActivity : Activity(), RecognitionListener {
         if (delayMs > 0L) mainHandler.postDelayed(continuationRunnable, delayMs)
         else mainHandler.post(continuationRunnable)
     }
-    private fun scheduleRetry(delayMs: Long) {
+    private fun scheduleRetry(delayMs: Long, isNoMatch: Boolean = false) {
         cancelRetryTimer()
+        pendingRetryIsNoMatch = isNoMatch
         val retryRunnable = Runnable {
             pendingRetry = null
+            pendingRetryIsNoMatch = false
             if (isFinishing || isDestroyed || !session.listenRequested) {
                 ended()
+                return@Runnable
+            }
+            if (isNoMatch && !VoiceLoop.enabled(this)) {
+                session.cancel()
+                ended()
+                status.text = ready
                 return@Runnable
             }
             startListening(isRetry = true)
@@ -481,6 +502,7 @@ class VoiceActivity : Activity(), RecognitionListener {
     private fun cancelRetryTimer() {
         pendingRetry?.let { mainHandler.removeCallbacks(it) }
         pendingRetry = null
+        pendingRetryIsNoMatch = false
     }
     private fun cancelStartGapTimer() {
         pendingStartGap?.let { mainHandler.removeCallbacks(it) }
@@ -539,7 +561,13 @@ class VoiceActivity : Activity(), RecognitionListener {
         update.displayText?.let { transcript.setText(it) }
     }
     override fun onError(error: Int) {
-        when (val action = session.onError(error, autoSendEnabled = VoiceLoop.enabled(this), nowMs = SystemClock.elapsedRealtime())) {
+        val currentTranscript = transcript.text.toString()
+        when (val action = session.onError(
+            error = error,
+            autoSendEnabled = VoiceLoop.enabled(this),
+            nowMs = SystemClock.elapsedRealtime(),
+            currentTranscript = currentTranscript,
+        )) {
             is VoiceInputSession.ErrorAction.Retry -> {
                 listening = false
                 destroyRecognizer()
@@ -551,20 +579,34 @@ class VoiceActivity : Activity(), RecognitionListener {
                 status.text = getString(statusRes, action.attempt, action.maxRetries)
                 scheduleRetry(action.delayMs)
             }
+            is VoiceInputSession.ErrorAction.RestartNoMatch -> {
+                listening = false
+                destroyRecognizer()
+                status.text = getString(R.string.voice_retrying_no_match, action.attempt, action.maxRestarts)
+                scheduleRetry(action.delayMs, isNoMatch = true)
+            }
             VoiceInputSession.ErrorAction.IgnoreDuringGrace -> {
                 // Continuation listener failed during the grace window; let the grace timer send accumulated text.
                 if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
             }
             is VoiceInputSession.ErrorAction.FinishWithAccumulated -> {
-                cancelGraceTimers()
+                cancelPendingTimers()
                 if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
+                else invalidateRecognizer()
+                ended()
+                transcript.setText(action.text)
+                sendTranscript(auto = true)
+            }
+            is VoiceInputSession.ErrorAction.SendPartial -> {
+                cancelPendingTimers()
+                invalidateRecognizer()
                 ended()
                 transcript.setText(action.text)
                 sendTranscript(auto = true)
             }
             is VoiceInputSession.ErrorAction.ReviewAccumulated -> {
-                cancelGraceTimers()
+                cancelPendingTimers()
                 if (VoiceInputSession.isRecoverableRecognizerError(error)) destroyRecognizer()
                 ended()
                 transcript.setText(action.text)
