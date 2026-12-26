@@ -8,6 +8,15 @@ import org.junit.Test
 
 /** Pure JVM tests for voice input grace-period merging, recognizer start gap, error 7 handling, and error 8 / 11 retry logic. */
 class VoiceInputSessionTest {
+    @Test fun endpointingAndGraceTimingsMatchConfiguredThresholds() {
+        assertEquals(4500L, VoiceInputSession.COMPLETE_SILENCE_MS)
+        assertEquals(4000L, VoiceInputSession.POSSIBLY_COMPLETE_SILENCE_MS)
+        assertEquals(4000L, VoiceInputSession.MIN_SPEECH_LENGTH_MS)
+        assertEquals(2200L, VoiceInputSession.GRACE_PERIOD_MS)
+        assertTrue(VoiceInputSession.COMPLETE_SILENCE_MS >= VoiceInputSession.POSSIBLY_COMPLETE_SILENCE_MS)
+        assertTrue(VoiceInputSession.GRACE_PERIOD_MS > VoiceInputSession.MIN_RECOGNIZER_GAP_MS + VoiceInputSession.RMS_WARMUP_MS)
+    }
+
     @Test fun normalizeSessionIdReturnsNullWhenBlankAndTrimsValidIds() {
         assertNull(VoiceInputSession.normalizeSessionId(null))
         assertNull(VoiceInputSession.normalizeSessionId(""))

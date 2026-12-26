@@ -11,10 +11,10 @@ package ai.muse.gadgeteverywhere
  */
 internal class VoiceInputSession {
     companion object {
-        const val COMPLETE_SILENCE_MS = 2800L
-        const val POSSIBLY_COMPLETE_SILENCE_MS = 2500L
-        const val MIN_SPEECH_LENGTH_MS = 3000L
-        const val GRACE_PERIOD_MS = 1200L
+        const val COMPLETE_SILENCE_MS = 4500L
+        const val POSSIBLY_COMPLETE_SILENCE_MS = 4000L
+        const val MIN_SPEECH_LENGTH_MS = 4000L
+        const val GRACE_PERIOD_MS = 2200L
         const val RETRY_DELAY_MS = 600L
         val RETRY_BUSY_DELAYS_MS = longArrayOf(1500L, 3000L, 5000L, 8000L)
         const val RETRY_NO_MATCH_DELAY_MS = 800L
