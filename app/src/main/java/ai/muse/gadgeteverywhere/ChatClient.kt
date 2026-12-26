@@ -113,7 +113,9 @@ object ChatClient {
     }
 
     fun send(context: Context, text: String, image: ByteArray?, mime: String?, done: (JSONObject) -> Unit) =
-        background(context, done) { it.send(text, image, mime, null, 120) }
+        send(context, text, image, mime, null, done)
+    fun send(context: Context, text: String, image: ByteArray?, mime: String?, sessionId: String?, done: (JSONObject) -> Unit) =
+        background(context, done) { it.send(text, image, mime, VoiceInputSession.normalizeSessionId(sessionId), 120) }
     fun sendVoice(context: Context, wav: ByteArray, done: (JSONObject) -> Unit) =
         background(context, done) { it.sendVoice(wav, 120) }
     fun history(context: Context, done: (JSONObject) -> Unit) = background(context, done) { it.history(20) }

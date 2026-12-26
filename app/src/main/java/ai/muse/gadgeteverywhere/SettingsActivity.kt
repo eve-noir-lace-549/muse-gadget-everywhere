@@ -135,6 +135,25 @@ class SettingsActivity : Activity() {
         toggle(IncomingCall.BLOCKED, R.string.incoming_block)
         section(R.string.settings_voice, R.string.settings_voice_help)
         toggle(VoiceLoop.SETTING, R.string.voice_auto_send)
+        val voiceSessionLabel = Ui.bodyText(this, 14f).apply {
+            text = getString(R.string.voice_session_id)
+            setPadding(0, 20, 0, 0)
+        }
+        group.addView(voiceSessionLabel)
+        val voiceSessionField = Ui.field(
+            this,
+            getString(R.string.voice_session_id),
+            type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+        ).apply {
+            id = View.generateViewId()
+            tag = VoiceActivity.KEY_SESSION_ID
+            voiceSessionLabel.labelFor = id
+            setText(VoiceActivity.configuredSessionId(this@SettingsActivity).orEmpty())
+            setTextColor(getColor(R.color.ink))
+            setHintTextColor(getColor(R.color.ink_dim))
+            if (android.os.Build.VERSION.SDK_INT >= 26) importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        }
+        group.addView(voiceSessionField)
         wakeSection = section(R.string.settings_wake, R.string.settings_wake_help).apply { tag = "wake_section" }
         wakePanel = group
         addWakeViews(group)
@@ -184,6 +203,7 @@ class SettingsActivity : Activity() {
                         val unchanged = AppSettings.same(result, stored)
                         try {
                             AppSettings.write(this@SettingsActivity, result)
+                            VoiceActivity.saveSessionId(this@SettingsActivity, voiceSessionField.text.toString())
                             if (!result.optBoolean(VoiceLoop.SETTING, false)) VoiceLoop.disarm()
                             if (!unchanged) GadgetService.stop(this@SettingsActivity)
                             keyHint.visibility = android.view.View.GONE

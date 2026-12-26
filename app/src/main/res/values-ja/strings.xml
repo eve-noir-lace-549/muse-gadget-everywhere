@@ -66,6 +66,7 @@
     <string name="call_full_duplex">全二重（ヘッドホンを使用）</string>
     <string name="settings_voice">音声入力</string>
     <string name="settings_voice_help">オンにすると、「デバイスに話しかける」で文字起こしが確定したときに自動で Muse に送信し、返信音声の再生が終わるともう一度聞き取りを開始します。</string>
+    <string name="voice_session_id">送信先チャットのセッション ID（空欄にするとメインのチャット）</string>
     <string name="notif_connected">Muse に接続済み</string>
 
     <!-- Hey Muse -->
@@ -151,6 +152,8 @@
     <string name="voice_local_commands">ローカルコマンド：pause / resume / stop、暫停 / 繼續 / 停止、または scene に続けてシーン ID。</string>
     <string name="voice_unavailable">音声認識を使用できません。音声認識エンジンをインストールするか、設定してください。</string>
     <string name="voice_recording">聞き取り中…</string>
+    <string name="voice_grace_waiting">送信待機中… 続けて話せます。</string>
+    <string name="voice_retrying">音声認識が切断されました。再試行しています（%1$d/%2$d）…</string>
     <string name="voice_in_call">Muse と通話中です。先に通話を終了してください。</string>
     <string name="voice_call_ending">通話を終了しています…</string>
     <string name="voice_permission">マイクの権限が許可されませんでした。</string>
