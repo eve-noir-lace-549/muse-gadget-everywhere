@@ -129,4 +129,182 @@ class VoiceLoopTest {
         assertFalse(m.onMediaEnded("job-c", enabled = true))
         assertFalse(m.consumeReopen(enabled = true))
     }
+
+    @Test fun streamPlayWithFinalFalseWaitsAtEndedUntilFinalChunk() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-1", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        // Underrun: chunk 1 ended while streamFinal=false; do NOT reopen yet.
+        assertFalse(m.onMediaEnded("stream-1", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+        assertTrue(m.isWaitingForChunk("stream-1"))
+        assertFalse(m.consumeReopen(enabled = true))
+
+        // Re-arm and run full underrun -> enqueue(final=true) -> ended -> reopen path.
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-1", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-1", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        assertTrue(m.onMediaChunkEnqueued("stream-1", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+        assertFalse(m.isWaitingForChunk("stream-1"))
+
+        assertTrue(m.onMediaEnded("stream-1", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun gaplessEnqueueFinalTrueReopensOnEnded() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-2", enabled = true, streamFinal = false))
+        assertTrue(m.onMediaChunkEnqueued("stream-2", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        assertTrue(m.onMediaChunkEnqueued("stream-2", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        // Stream finishes naturally with streamFinal=true.
+        assertTrue(m.onMediaEnded("stream-2", enabled = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun finishWhilePlayingReopensOnlyWhenEnded() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-3", enabled = true, streamFinal = false))
+
+        assertFalse(m.onMediaFinish("stream-3", enabled = true))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        assertTrue(m.onMediaEnded("stream-3", enabled = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun finishWhileAlreadyEndedFiresEndedPathOnce() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-4", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-4", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        // First finish triggers reopen; duplicate finish or ended does not fire again.
+        assertTrue(m.onMediaFinish("stream-4", enabled = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertFalse(m.onMediaFinish("stream-4", enabled = true))
+        assertFalse(m.onMediaEnded("stream-4", enabled = true, streamFinal = true))
+
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun endedWithStreamFinalTrueWhileWaitingFiresOnce() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-4b", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-4b", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        assertTrue(m.onMediaEnded("stream-4b", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertFalse(m.onMediaEnded("stream-4b", enabled = true, streamFinal = true))
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun multipleUnderrunResumesTransitionCorrectly() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-5", enabled = true, streamFinal = false))
+
+        // First underrun, resumed with non-final chunk.
+        assertFalse(m.onMediaEnded("stream-5", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+        assertTrue(m.onMediaChunkEnqueued("stream-5", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        // Second underrun, resumed with final chunk.
+        assertFalse(m.onMediaEnded("stream-5", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+        assertTrue(m.onMediaChunkEnqueued("stream-5", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+
+        assertTrue(m.onMediaEnded("stream-5", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertTrue(m.consumeReopen(enabled = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun chunkWaitTimeoutReturnsToIdleWithoutReopen() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-6", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-6", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        // Unrelated job timeout is ignored.
+        assertFalse(m.onChunkWaitTimeout("other-job"))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        // Active job timeout returns cleanly to IDLE without reopening mic.
+        assertTrue(m.onChunkWaitTimeout("stream-6"))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+        assertFalse(m.onMediaFinish("stream-6", enabled = true))
+        assertFalse(m.onMediaEnded("stream-6", enabled = true, streamFinal = true))
+        assertFalse(m.consumeReopen(enabled = true))
+    }
+
+    @Test fun stopOrErrorDuringChunkWaitDisarms() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-7", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-7", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        assertFalse(m.onMediaAborted("other-job"))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        assertTrue(m.onMediaAborted("stream-7"))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+        assertFalse(m.onMediaFinish("stream-7", enabled = true))
+        assertFalse(m.onChunkWaitTimeout("stream-7"))
+    }
+
+    @Test fun turningSettingOffDuringChunkWaitDisarms() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-8", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-8", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaChunkEnqueued("stream-8", enabled = false, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-9", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-9", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaFinish("stream-9", enabled = false))
+        assertEquals(VoiceLoopMachine.State.IDLE, m.state)
+    }
+
+    @Test fun newMediaPlayDuringChunkWaitTracksNewJob() {
+        val m = VoiceLoopMachine()
+        m.arm()
+        assertTrue(m.onMediaPlay("stream-10", enabled = true, streamFinal = false))
+        assertFalse(m.onMediaEnded("stream-10", enabled = true, streamFinal = false))
+        assertEquals(VoiceLoopMachine.State.WAITING_FOR_CHUNK, m.state)
+
+        assertTrue(m.onMediaPlay("stream-11", enabled = true, streamFinal = true))
+        assertEquals(VoiceLoopMachine.State.PLAYING_REPLY, m.state)
+        assertFalse(m.onMediaFinish("stream-10", enabled = true))
+        assertTrue(m.onMediaEnded("stream-11", enabled = true))
+        assertEquals(VoiceLoopMachine.State.REOPENING, m.state)
+        assertTrue(m.consumeReopen(enabled = true))
+    }
 }

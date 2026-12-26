@@ -29,6 +29,9 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     private val mediaSession = MediaSession.Builder(context, player).build()
     private var mediaJob = ""
     private var mediaError: String? = null
+    private var streamFinal = true
+    private var endedDispatched = false
+    private var chunkWaitTimedOut = false
     private var tts: TextToSpeech? = null
     @Volatile private var speechReady = false
     @Volatile private var speechState = "initializing"
@@ -57,9 +60,21 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
     }
 
     private val mediaResume = Runnable { WakeWord.resume(WakeWord.MEDIA) }
+    private val chunkWaitTimeout = Runnable {
+        if (!streamFinal && !chunkWaitTimedOut && player.playbackState == Player.STATE_ENDED) {
+            chunkWaitTimedOut = true
+            endedDispatched = true
+            VoiceLoop.onChunkWaitTimeout(mediaJob)
+            mediaChanged()
+        }
+    }
 
     /** Sound is meant to come out: it is asked to play, and is playing or about to. Paused, ended, idle and failed are not. */
     private fun sounding() = player.playWhenReady && (player.playbackState == Player.STATE_BUFFERING || player.playbackState == Player.STATE_READY)
+
+    /** Waiting for a follow-up streamed chunk after an underrun; keep wake-word paused until chunk, finish, abort, or timeout. */
+    private fun awaitingChunk() = !streamFinal && !chunkWaitTimedOut && mediaError == null && mediaJob.isNotEmpty() &&
+        player.mediaItemCount > 0 && player.playbackState == Player.STATE_ENDED
 
     /**
      * Hey Muse listens again a second after the sound stops, and not while it plays. It reads the player and never a callback's
@@ -68,15 +83,29 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
      */
     private fun mediaChanged() {
         main.removeCallbacks(mediaResume)
-        if (sounding()) WakeWord.pause(WakeWord.MEDIA) else main.postDelayed(mediaResume, MEDIA_QUIET_MS)
+        if (sounding() || awaitingChunk()) WakeWord.pause(WakeWord.MEDIA) else main.postDelayed(mediaResume, MEDIA_QUIET_MS)
+    }
+
+    private fun fireEndedOnce() {
+        if (endedDispatched || mediaJob.isEmpty() || mediaError != null) return
+        endedDispatched = true
+        emit("media.ended", status())
+        VoiceLoop.onMediaEnded(context, mediaJob, streamFinal = true)
     }
 
     init {
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) {
-                    emit("media.ended", status())
-                    VoiceLoop.onMediaEnded(context, mediaJob)
+                    if (streamFinal) {
+                        main.removeCallbacks(chunkWaitTimeout)
+                        fireEndedOnce()
+                    } else {
+                        chunkWaitTimedOut = false
+                        main.removeCallbacks(chunkWaitTimeout)
+                        main.postDelayed(chunkWaitTimeout, VoiceLoop.CHUNK_WAIT_TIMEOUT_MS)
+                        VoiceLoop.onMediaEnded(context, mediaJob, streamFinal = false)
+                    }
                 }
                 GadgetService.playbackActive(player.playWhenReady && state != Player.STATE_ENDED && state != Player.STATE_IDLE)
                 mediaChanged()
@@ -87,9 +116,11 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = mediaChanged()
             override fun onPlayerError(error: PlaybackException) {
+                main.removeCallbacks(chunkWaitTimeout)
                 mediaError = error.errorCodeName
                 emit("media.error", JSONObject().put("job_id", mediaJob).put("error", mediaError))
                 VoiceLoop.onMediaAborted(mediaJob)
+                mediaChanged()
             }
         })
         startEngine()
@@ -143,9 +174,50 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         }
         mediaJob = UUID.randomUUID().toString()
         mediaError = null
+        streamFinal = params.optBoolean("final", true)
+        endedDispatched = false
+        chunkWaitTimedOut = false
+        main.removeCallbacks(chunkWaitTimeout)
         startPlaying { player.setMediaItems(items); player.prepare() }
-        VoiceLoop.onMediaPlay(context, mediaJob)
+        VoiceLoop.onMediaPlay(context, mediaJob, streamFinal)
         return status().put("dispatch", "accepted")
+    }
+
+    fun enqueue(params: JSONObject): JSONObject {
+        require(mediaJob.isNotEmpty() && player.mediaItemCount > 0) { "no active media job" }
+        require(mediaError == null) { "media playback failed" }
+        val requestedJob = params.optString("job_id", "")
+        if (requestedJob.isNotEmpty()) require(requestedJob == mediaJob) { "media job mismatch" }
+        val source = params.getString("url")
+        val builder = MediaItem.Builder().setUri(DeviceBridge.resourceUri(context, source))
+            .setMediaId(source)
+        if (params.has("mime")) builder.setMimeType(params.getString("mime"))
+        val item = builder.build()
+        val isFinal = params.optBoolean("final", false)
+        val wasEnded = player.playbackState == Player.STATE_ENDED
+        val newIndex = player.mediaItemCount
+        main.removeCallbacks(chunkWaitTimeout)
+        chunkWaitTimedOut = false
+        if (isFinal) streamFinal = true
+        player.addMediaItem(item)
+        if (wasEnded) {
+            endedDispatched = false
+            startPlaying { player.seekTo(newIndex, 0L); player.prepare() }
+        }
+        VoiceLoop.onMediaChunkEnqueued(context, mediaJob, streamFinal)
+        return status().put("dispatch", "accepted")
+    }
+
+    private fun finishStream() {
+        main.removeCallbacks(chunkWaitTimeout)
+        streamFinal = true
+        if (mediaJob.isEmpty() || mediaError != null) return
+        if (player.playbackState == Player.STATE_ENDED) {
+            fireEndedOnce()
+            mediaChanged()
+        } else {
+            VoiceLoop.onMediaFinish(context, mediaJob)
+        }
     }
 
     /**
@@ -163,7 +235,17 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         when (params.getString("action")) {
             "pause" -> player.pause()
             "resume" -> { require(player.mediaItemCount > 0) { "no media loaded" }; startPlaying {} }
-            "stop" -> { VoiceLoop.onMediaAborted(mediaJob); player.stop(); player.clearMediaItems() }
+            "stop" -> {
+                main.removeCallbacks(chunkWaitTimeout)
+                streamFinal = true
+                endedDispatched = false
+                chunkWaitTimedOut = false
+                VoiceLoop.onMediaAborted(mediaJob)
+                player.stop()
+                player.clearMediaItems()
+                mediaChanged()
+            }
+            "finish" -> finishStream()
             "next" -> { require(player.hasNextMediaItem()) { "no next item" }; player.seekToNextMediaItem() }
             "previous" -> { require(player.hasPreviousMediaItem()) { "no previous item" }; player.seekToPreviousMediaItem() }
             "seek" -> {
@@ -182,18 +264,24 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         return status()
     }
 
-    fun status(): JSONObject = JSONObject().put("job_id", mediaJob)
-        .put("state", when {
-            mediaError != null -> "error"
-            player.playbackState == Player.STATE_BUFFERING -> "buffering"
-            player.playbackState == Player.STATE_ENDED -> "ended"
-            player.isPlaying -> "playing"
-            player.playbackState == Player.STATE_READY -> "paused"
-            else -> "idle"
-        }).put("position_s", player.currentPosition / 1000.0)
-        .put("duration_s", if (player.duration >= 0) player.duration / 1000.0 else JSONObject.NULL)
-        .put("queue_size", player.mediaItemCount).put("index", player.currentMediaItemIndex)
-        .put("volume", player.volume.toDouble()).put("error", mediaError ?: JSONObject.NULL)
+    fun status(): JSONObject {
+        val queueSize = player.mediaItemCount
+        val index = player.currentMediaItemIndex
+        val remaining = maxOf(0, queueSize - 1 - index)
+        return JSONObject().put("job_id", mediaJob)
+            .put("state", when {
+                mediaError != null -> "error"
+                player.playbackState == Player.STATE_BUFFERING -> "buffering"
+                player.playbackState == Player.STATE_ENDED -> "ended"
+                player.isPlaying -> "playing"
+                player.playbackState == Player.STATE_READY -> "paused"
+                else -> "idle"
+            }).put("position_s", player.currentPosition / 1000.0)
+            .put("duration_s", if (player.duration >= 0) player.duration / 1000.0 else JSONObject.NULL)
+            .put("queue_size", queueSize).put("index", index)
+            .put("remaining_items", remaining).put("stream_final", streamFinal)
+            .put("volume", player.volume.toDouble()).put("error", mediaError ?: JSONObject.NULL)
+    }
 
     fun speak(params: JSONObject): JSONObject {
         if (speechState == "unavailable") startEngine()   // for the next text, if this one comes too early
@@ -255,6 +343,7 @@ class NativeMedia(private val context: Context, private val emit: (String, JSONO
         WakeWord.resume(WakeWord.SPEECH)
         mediaSession.release()
         player.release()
+        main.removeCallbacks(chunkWaitTimeout)
         main.removeCallbacks(mediaResume)
         WakeWord.resume(WakeWord.MEDIA)
         GadgetService.playbackActive(false)

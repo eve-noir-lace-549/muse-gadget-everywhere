@@ -41,7 +41,10 @@ def runtime(tmp_path):
 
 @pytest.mark.parametrize('command,params', [
     ('screen.show', {'text': 3}), ('media.control', {'action': 'seek', 'value': True}),
-    ('media.play', {}), ('camera.capture', {'silent': True}),
+    ('media.play', {}), ('media.play', {'url': 'a.mp3', 'final': 'yes'}),
+    ('media.enqueue', {}), ('media.enqueue', {'url': 'b.mp3', 'final': 1}),
+    ('media.enqueue', {'url': 'b.mp3', 'unknown': True}),
+    ('camera.capture', {'silent': True}),
     ('events.emit', {'type': 'x', 'data': []}), ('no.such.command', {}),
     ('media.control', {'action': 'volume', 'value': float('nan')}),
     ('screen.show', {'text': 'x' * 140000}), ('screen.show', []),
@@ -389,3 +392,25 @@ def test_device_diagnose_is_registered_and_returns_checks(runtime, tmp_path, mon
     assert any(c["name"] == "Notifications" for c in payload["checks"])
     assert "CANARY" not in json.dumps(payload)
     assert payload["report"].startswith("Muse Gadget ")
+
+
+def test_streaming_media_specs_and_dispatch(runtime):
+    specs = runtime.specs()
+    assert "final" in specs["media.play"]["optional"]
+    assert specs["media.play"]["optional"]["final"]["type"] == "boolean"
+    assert "media.enqueue" in specs
+    assert set(specs["media.enqueue"]["required"]) == {"url"}
+    assert {"job_id", "title", "mime", "final"} <= set(specs["media.enqueue"]["optional"])
+    assert specs["media.enqueue"]["optional"]["final"]["type"] == "boolean"
+    assert "finish" in specs["media.control"]["required"]["action"]["description"]
+    assert "stream_final" in specs["media.status"]["description"]
+    assert "remaining_items" in specs["media.status"]["description"]
+
+    assert runtime.run("media.play", {"url": "chunk1.mp3"})["ok"]
+    assert runtime.run("media.play", {"url": "chunk1.mp3", "final": False})["ok"]
+    assert runtime.run("media.enqueue", {"url": "chunk2.mp3"})["ok"]
+    assert runtime.run("media.enqueue", {"url": "chunk3.mp3", "job_id": "job-1", "final": True, "mime": "audio/mpeg", "title": "Reply"})["ok"]
+    assert runtime.run("media.control", {"action": "finish"})["ok"]
+    assert [cmd for cmd, _ in runtime.native.calls] == [
+        "media.play", "media.play", "media.enqueue", "media.enqueue", "media.control"
+    ]

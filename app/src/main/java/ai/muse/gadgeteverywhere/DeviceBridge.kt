@@ -219,6 +219,7 @@ class DeviceBridge(context: Context) {
             open(DisplayActivity::class.java, JSONObject().put("mode", "media").put("job_id", result.getString("job_id")))
             result
         }
+        "media.enqueue" -> media.enqueue(params)
         "media.control" -> media.control(params)
         "media.status" -> media.status()
         "speech.say" -> media.speak(params)
