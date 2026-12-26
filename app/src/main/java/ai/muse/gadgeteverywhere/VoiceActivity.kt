@@ -421,15 +421,19 @@ class VoiceActivity : Activity(), RecognitionListener {
             status.setText(R.string.voice_unavailable)
         }
     }
-    private fun startGracePeriod() {
-        cancelGraceTimers()
+    private fun scheduleGraceSend(delayMs: Long) {
+        pendingGraceSend?.let { mainHandler.removeCallbacks(it) }
         val graceRunnable = Runnable {
             pendingGraceSend = null
             if (isFinishing || isDestroyed || !session.inGracePeriod) return@Runnable
             finishGraceImmediately()
         }
         pendingGraceSend = graceRunnable
-        mainHandler.postDelayed(graceRunnable, VoiceInputSession.GRACE_PERIOD_MS)
+        mainHandler.postDelayed(graceRunnable, delayMs)
+    }
+    private fun startGracePeriod(graceMs: Long) {
+        cancelGraceTimers()
+        scheduleGraceSend(graceMs)
 
         // Cancel any lingering recognizer state immediately so teardown overlaps with the cooldown gap.
         invalidateRecognizer()
@@ -542,7 +546,7 @@ class VoiceActivity : Activity(), RecognitionListener {
             is VoiceInputSession.FinalAction.StartGracePeriod -> {
                 transcript.setText(action.mergedText)
                 status.setText(R.string.voice_grace_waiting)
-                startGracePeriod()
+                startGracePeriod(action.graceMs)
             }
             is VoiceInputSession.FinalAction.SendNow -> {
                 ended()
@@ -553,7 +557,7 @@ class VoiceActivity : Activity(), RecognitionListener {
     }
     override fun onPartialResults(results: Bundle) {
         val partial = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
-        val update = session.onPartialResult(partial)
+        val update = session.onPartialResult(partial, SystemClock.elapsedRealtime())
         if (update.cancelledGrace) {
             cancelGraceTimers()
             status.setText(R.string.voice_recording)
@@ -624,14 +628,16 @@ class VoiceActivity : Activity(), RecognitionListener {
         session.onReadyForSpeech()
     }
     override fun onBeginningOfSpeech() {
-        if (session.onBeginningOfSpeech()) {
-            cancelGraceTimers()
+        val holdMs = session.onBeginningOfSpeech()
+        if (holdMs != null) {
+            scheduleGraceSend(holdMs)
             status.setText(R.string.voice_recording)
         }
     }
     override fun onRmsChanged(rms: Float) {
-        if (session.onRmsChanged(rms, SystemClock.elapsedRealtime())) {
-            cancelGraceTimers()
+        val holdMs = session.onRmsChanged(rms, SystemClock.elapsedRealtime())
+        if (holdMs != null) {
+            scheduleGraceSend(holdMs)
             status.setText(R.string.voice_recording)
         }
     }

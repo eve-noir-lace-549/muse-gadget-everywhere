@@ -6,15 +6,232 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** Pure JVM tests for voice input grace-period merging, recognizer start gap, error 7 handling, and error 8 / 11 retry logic. */
+/** Pure JVM tests for Japanese-aware adaptive grace, RMS/partial silence back-calculation, provisional hold, transcript merging, recognizer start gap, error 7 handling, and error 8 / 11 retry logic. */
 class VoiceInputSessionTest {
     @Test fun endpointingAndGraceTimingsMatchConfiguredThresholds() {
-        assertEquals(4500L, VoiceInputSession.COMPLETE_SILENCE_MS)
-        assertEquals(4000L, VoiceInputSession.POSSIBLY_COMPLETE_SILENCE_MS)
-        assertEquals(4000L, VoiceInputSession.MIN_SPEECH_LENGTH_MS)
-        assertEquals(2200L, VoiceInputSession.GRACE_PERIOD_MS)
+        assertEquals(2000L, VoiceInputSession.COMPLETE_SILENCE_MS)
+        assertEquals(1600L, VoiceInputSession.POSSIBLY_COMPLETE_SILENCE_MS)
+        assertEquals(1200L, VoiceInputSession.MIN_SPEECH_LENGTH_MS)
+        assertEquals(1500L, VoiceInputSession.GRACE_PERIOD_MS)
+        assertEquals(2800L, VoiceInputSession.TARGET_COMPLETE_SILENCE_MS)
+        assertEquals(3100L, VoiceInputSession.TARGET_NEUTRAL_SILENCE_MS)
+        assertEquals(3600L, VoiceInputSession.TARGET_INCOMPLETE_SILENCE_MS)
+        assertEquals(900L, VoiceInputSession.MIN_GRACE_MS)
+        assertEquals(2000L, VoiceInputSession.MAX_GRACE_MS)
+        assertEquals(1500L, VoiceInputSession.PROVISIONAL_HOLD_MS)
         assertTrue(VoiceInputSession.COMPLETE_SILENCE_MS >= VoiceInputSession.POSSIBLY_COMPLETE_SILENCE_MS)
-        assertTrue(VoiceInputSession.GRACE_PERIOD_MS > VoiceInputSession.MIN_RECOGNIZER_GAP_MS + VoiceInputSession.RMS_WARMUP_MS)
+        assertTrue(VoiceInputSession.MIN_GRACE_MS > VoiceInputSession.MIN_RECOGNIZER_GAP_MS + VoiceInputSession.RMS_WARMUP_MS)
+        assertTrue(VoiceInputSession.GRACE_PERIOD_MS in VoiceInputSession.MIN_GRACE_MS..VoiceInputSession.MAX_GRACE_MS)
+    }
+
+    @Test fun classifyTranscriptEndingRecognizesCompleteMidSentenceAndNeutralForms() {
+        val completeSamples = listOf(
+            "明日の天気です",
+            "ありがとうございます",
+            "分かりました",
+            "雨でした",
+            "分かりません",
+            "教えてください",
+            "晴れでしょう",
+            "行きましょう",
+            "終わった",
+            "晴れだ",
+            "大丈夫ですよ",
+            "いいですね",
+            "天気はどうですか",
+            "電気をつけて。",
+            "明日雨？",
+            "すごい！",
+            "Are you ready?",
+            "Done!",
+            "Check the weather.",
+            "はい",
+            "いいえ",
+            "こんにちは",
+            "こんばんは",
+            "ありがとう",
+            "おはよう",
+            "  明日の天気です  ",
+        )
+        for (sample in completeSamples) {
+            assertEquals(
+                "Expected COMPLETE for '$sample'",
+                VoiceInputSession.TranscriptEnding.COMPLETE,
+                VoiceInputSession.classifyTranscriptEnding(sample),
+            )
+        }
+
+        val midSentenceSamples = listOf(
+            "明日の天気は",
+            "雨が",
+            "電気を",
+            "明日の朝に",
+            "東京へ",
+            "明日の天気と",
+            "リビングで",
+            "寒いから",
+            "時間がないので",
+            "雨だけど",
+            "雨ですけど",
+            "そうなんですが",
+            "そうだけれど",
+            "そうだけれども",
+            "今日は雨だし",
+            "電気をつけて",
+            "明日の予定も",
+            "雨が降れば",
+            "行ったのに",
+            "歩きながら",
+            "もし晴れなら",
+            "終わったら",
+            "走ったり",
+            "それとか",
+            "昨日って",
+            "えーと",
+            "えっと",
+            "明日の天気、",
+            "明日の天気ですか、",
+            "こんにちは、",
+            "check the weather,",
+            "えー…",
+            "Wait...",
+        )
+        for (sample in midSentenceSamples) {
+            assertEquals(
+                "Expected MID_SENTENCE for '$sample'",
+                VoiceInputSession.TranscriptEnding.MID_SENTENCE,
+                VoiceInputSession.classifyTranscriptEnding(sample),
+            )
+        }
+
+        val neutralSamples = listOf(
+            "",
+            "   ",
+            "明日の天気",
+            "タイマー",
+            "check the weather",
+            "どうしたの",
+        )
+        for (sample in neutralSamples) {
+            assertEquals(
+                "Expected NEUTRAL for '$sample'",
+                VoiceInputSession.TranscriptEnding.NEUTRAL,
+                VoiceInputSession.classifyTranscriptEnding(sample),
+            )
+        }
+    }
+
+    @Test fun computeGracePeriodMsAdjustsByEndingBackCalculationAndClamp() {
+        // Without observed silence (falls back to POSSIBLY_COMPLETE_SILENCE_MS = 1600ms):
+        assertEquals(1200L, VoiceInputSession.computeGracePeriodMs("明日の天気です", observedSilenceMs = null))
+        assertEquals(1500L, VoiceInputSession.computeGracePeriodMs("明日の天気", observedSilenceMs = null))
+        assertEquals(2000L, VoiceInputSession.computeGracePeriodMs("明日の天気は", observedSilenceMs = null))
+
+        // Recognizer honored extras (~1800ms observed silence): total silence lands on 2.8s / 3.1s / 3.6s.
+        assertEquals(1000L, VoiceInputSession.computeGracePeriodMs("明日の天気です", observedSilenceMs = 1800L))
+        assertEquals(1300L, VoiceInputSession.computeGracePeriodMs("明日の天気", observedSilenceMs = 1800L))
+        assertEquals(1800L, VoiceInputSession.computeGracePeriodMs("明日の天気は", observedSilenceMs = 1800L))
+
+        // Backend ignored extras and cut early (~1200ms observed silence): grace expands up to maxGrace (2000ms).
+        assertEquals(1600L, VoiceInputSession.computeGracePeriodMs("明日の天気です", observedSilenceMs = 1200L))
+        assertEquals(1900L, VoiceInputSession.computeGracePeriodMs("明日の天気", observedSilenceMs = 1200L))
+        assertEquals(2000L, VoiceInputSession.computeGracePeriodMs("明日の天気は", observedSilenceMs = 1200L))
+
+        // Long recognizer wait (~2200ms observed silence): grace never drops below minGrace (900ms).
+        assertEquals(900L, VoiceInputSession.computeGracePeriodMs("明日の天気です", observedSilenceMs = 2200L))
+        assertEquals(900L, VoiceInputSession.computeGracePeriodMs("明日の天気", observedSilenceMs = 2200L))
+        assertEquals(1400L, VoiceInputSession.computeGracePeriodMs("明日の天気は", observedSilenceMs = 2200L))
+
+        // Negative or very large observed silence is clamped safely.
+        assertEquals(2000L, VoiceInputSession.computeGracePeriodMs("明日の天気です", observedSilenceMs = -500L))
+        assertEquals(900L, VoiceInputSession.computeGracePeriodMs("明日の天気は", observedSilenceMs = 5000L))
+    }
+
+    @Test fun partialResultTimingBackCalculatesGraceAndIgnoresDuplicatePartials() {
+        val s = VoiceInputSession()
+        s.beginNewListen()
+
+        // Changed partials advance lastPartialChangeMs; duplicate partial does not.
+        s.onPartialResult("明日の", nowMs = 1000L)
+        s.onPartialResult("明日の天気です", nowMs = 1500L)
+        s.onPartialResult("明日の天気です", nowMs = 2900L) // duplicate ignored
+
+        // onFinalResult at 3300ms -> observedSilenceMs = 3300 - 1500 = 1800ms -> grace = 2800 - 1800 = 1000ms.
+        val completeAction = s.onFinalResult("明日の天気です", autoSendEnabled = true, nowMs = 3300L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気です",
+                graceMs = 1000L,
+                ending = VoiceInputSession.TranscriptEnding.COMPLETE,
+            ),
+            completeAction,
+        )
+
+        // Mid-sentence utterance with early recognizer cutoff (1200ms silence) -> maxGrace 2000ms.
+        val s2 = VoiceInputSession()
+        s2.beginNewListen()
+        s2.onPartialResult("明日の天気は", nowMs = 1000L)
+        val midAction = s2.onFinalResult("明日の天気は", autoSendEnabled = true, nowMs = 2200L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気は",
+                graceMs = 2000L,
+                ending = VoiceInputSession.TranscriptEnding.MID_SENTENCE,
+            ),
+            midAction,
+        )
+    }
+
+    @Test fun activeSpeechRmsTracksVoiceEndAndIgnoresFlatRms() {
+        // Active speech RMS extends lastActivityMs past a lagging partial and works on negative dB scales.
+        val s = VoiceInputSession()
+        s.beginNewListen()
+        s.onPartialResult("明日の天気です", nowMs = 1000L)
+        assertNull(s.onRmsChanged(-18.0f, nowMs = 500L))
+        assertNull(s.onRmsChanged(-18.2f, nowMs = 600L))
+        // Sustained voice above -18 + 6 = -12 dB at 1300..1500ms (with a brief 100ms syllable dip).
+        assertNull(s.onRmsChanged(-10.0f, nowMs = 1200L))
+        assertNull(s.onRmsChanged(-9.5f, nowMs = 1300L))
+        assertNull(s.onRmsChanged(-16.0f, nowMs = 1400L)) // brief dip within 200ms hangover
+        assertNull(s.onRmsChanged(-10.5f, nowMs = 1500L)) // hangover keeps voice active at 1500ms
+        assertNull(s.onRmsChanged(-18.0f, nowMs = 1800L))
+
+        // Final at 3100ms: max(voice=1500, partial=1000) = 1500 -> observedSilence = 1600 -> grace = 2800 - 1600 = 1200ms.
+        val action = s.onFinalResult("明日の天気です", autoSendEnabled = true, nowMs = 3100L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気です",
+                graceMs = 1200L,
+                ending = VoiceInputSession.TranscriptEnding.COMPLETE,
+            ),
+            action,
+        )
+
+        // Flat RMS (constant 10.0 dB) must be ignored for both silence back-calculation and grace-period hold.
+        val flat = VoiceInputSession()
+        flat.beginNewListen()
+        flat.onPartialResult("明日の天気です", nowMs = 1000L)
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 1200L))
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 2000L))
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 2600L))
+
+        // Falls back to partial timing (2800 - 1000 = 1800ms silence -> 1000ms grace).
+        val flatAction = flat.onFinalResult("明日の天気です", autoSendEnabled = true, nowMs = 2800L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気です",
+                graceMs = 1000L,
+                ending = VoiceInputSession.TranscriptEnding.COMPLETE,
+            ),
+            flatAction,
+        )
+        // Flat 10.0 dB during grace must NOT false-trigger provisional hold.
+        flat.onReadyForSpeech()
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 3000L))
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 3100L))
+        assertNull(flat.onRmsChanged(10.0f, nowMs = 3300L))
+        assertFalse(flat.provisionalGraceHold)
+        assertTrue(flat.inGracePeriod)
     }
 
     @Test fun normalizeSessionIdReturnsNullWhenBlankAndTrimsValidIds() {
@@ -54,13 +271,22 @@ class VoiceInputSessionTest {
         s.beginNewListen()
 
         val action = s.onFinalResult("今日の天気を教えて", autoSendEnabled = true, nowMs = 1000L)
-        assertEquals(VoiceInputSession.FinalAction.StartGracePeriod("今日の天気を教えて"), action)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "今日の天気を教えて",
+                graceMs = 2000L,
+                ending = VoiceInputSession.TranscriptEnding.MID_SENTENCE,
+            ),
+            action,
+        )
         assertTrue(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
         assertTrue(s.continuationActive)
 
         val toSend = s.onGraceExpired()
         assertEquals("今日の天気を教えて", toSend)
         assertFalse(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
         assertFalse(s.continuationActive)
         assertFalse(s.listenRequested)
     }
@@ -70,87 +296,132 @@ class VoiceInputSessionTest {
         s.beginNewListen()
 
         assertEquals(
-            VoiceInputSession.FinalAction.StartGracePeriod("明日の天気と"),
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気と",
+                graceMs = 2000L,
+                ending = VoiceInputSession.TranscriptEnding.MID_SENTENCE,
+            ),
             s.onFinalResult("明日の天気と", autoSendEnabled = true, nowMs = 1000L),
         )
         assertTrue(s.inGracePeriod)
 
         // Blank partial during grace must neither cancel grace nor wipe text.
-        val blankPartial = s.onPartialResult("   ")
+        val blankPartial = s.onPartialResult("   ", nowMs = 1500L)
         assertNull(blankPartial.displayText)
         assertFalse(blankPartial.cancelledGrace)
         assertTrue(s.inGracePeriod)
 
         // Non-blank partial cancels grace and merges with accumulated transcript.
-        val partial = s.onPartialResult("週末の")
+        val partial = s.onPartialResult("週末の", nowMs = 1800L)
         assertTrue(partial.cancelledGrace)
         assertEquals("明日の天気と週末の", partial.displayText)
         assertFalse(s.inGracePeriod)
         assertTrue(s.continuationActive)
 
         // Subsequent partial updates merged preview without re-triggering cancel.
-        val partial2 = s.onPartialResult("週末の予定")
+        val partial2 = s.onPartialResult("週末の予定を教えてください", nowMs = 2200L)
         assertFalse(partial2.cancelledGrace)
-        assertEquals("明日の天気と週末の予定", partial2.displayText)
+        assertEquals("明日の天気と週末の予定を教えてください", partial2.displayText)
 
-        // Second final result merges cleanly and starts a fresh grace period.
-        val secondFinal = s.onFinalResult("週末の予定も教えて", autoSendEnabled = true, nowMs = 3500L)
-        assertEquals(VoiceInputSession.FinalAction.StartGracePeriod("明日の天気と週末の予定も教えて"), secondFinal)
+        // Second final result merges cleanly and switches to COMPLETE target (2800 - 1800 = 1000ms grace).
+        val secondFinal = s.onFinalResult("週末の予定を教えてください", autoSendEnabled = true, nowMs = 4000L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "明日の天気と週末の予定を教えてください",
+                graceMs = 1000L,
+                ending = VoiceInputSession.TranscriptEnding.COMPLETE,
+            ),
+            secondFinal,
+        )
         assertTrue(s.inGracePeriod)
 
-        assertEquals("明日の天気と週末の予定も教えて", s.onGraceExpired())
+        assertEquals("明日の天気と週末の予定を教えてください", s.onGraceExpired())
     }
 
-    @Test fun beginningOfSpeechCancelsGracePeriod() {
+    @Test fun beginningOfSpeechStartsBoundedProvisionalHoldAndConfirmsOnPartial() {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("hello", autoSendEnabled = true, nowMs = 1000L)
         assertTrue(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
 
-        assertTrue(s.onBeginningOfSpeech())
+        // Speech onset pauses auto-send with a single bounded provisional hold; second call does not re-extend.
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onBeginningOfSpeech())
+        assertTrue(s.inGracePeriod)
+        assertTrue(s.provisionalGraceHold)
+        assertNull(s.onBeginningOfSpeech())
+
+        // Non-blank partial confirms cancellation of the grace/provisional timer.
+        val partial = s.onPartialResult("world", nowMs = 1600L)
+        assertTrue(partial.cancelledGrace)
+        assertEquals("hello world", partial.displayText)
         assertFalse(s.inGracePeriod)
-        assertFalse(s.onBeginningOfSpeech())
+        assertFalse(s.provisionalGraceHold)
 
-        val second = s.onFinalResult("world", autoSendEnabled = true, nowMs = 2500L)
-        assertEquals(VoiceInputSession.FinalAction.StartGracePeriod("hello world"), second)
+        val second = s.onFinalResult("world.", autoSendEnabled = true, nowMs = 3400L)
+        assertEquals(
+            VoiceInputSession.FinalAction.StartGracePeriod(
+                mergedText = "hello world.",
+                graceMs = 1000L,
+                ending = VoiceInputSession.TranscriptEnding.COMPLETE,
+            ),
+            second,
+        )
+
+        // If provisional hold expires without any partial text (cough/bump), accumulated transcript still sends.
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onBeginningOfSpeech())
+        assertTrue(s.inGracePeriod)
+        assertEquals("hello world.", s.onGraceExpired())
+        assertFalse(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
     }
 
-    @Test fun rmsSpeechCancelsGraceOnlyAfterWarmupAndSustainedRise() {
+    @Test fun rmsSpeechStartsProvisionalHoldOnlyAfterWarmupAndSustainedRelativeRise() {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("電気をつけて", autoSendEnabled = true, nowMs = 1000L)
 
-        // Pop during warmup (< 150ms before readyForSpeech) does not cancel grace.
-        assertFalse(s.onRmsChanged(8.0f, nowMs = 1050L))
-        assertFalse(s.onRmsChanged(8.0f, nowMs = 1100L))
+        // Pop during warmup (< 150ms before readyForSpeech) does not trigger provisional hold.
+        assertNull(s.onRmsChanged(8.0f, nowMs = 1050L))
+        assertNull(s.onRmsChanged(8.0f, nowMs = 1100L))
         assertTrue(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
 
-        // Quiet ambient noise after warmup establishes baseline and does not cancel grace.
-        assertFalse(s.onRmsChanged(0.5f, nowMs = 1200L))
-        assertFalse(s.onRmsChanged(1.5f, nowMs = 1250L))
-        assertFalse(s.onRmsChanged(3.0f, nowMs = 1300L))
+        // Quiet ambient noise after warmup establishes baseline (~1.0 dB) and does not trigger hold.
+        assertNull(s.onRmsChanged(0.5f, nowMs = 1200L))
+        assertNull(s.onRmsChanged(1.0f, nowMs = 1250L))
+        assertNull(s.onRmsChanged(1.5f, nowMs = 1300L))
         assertTrue(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
 
-        // Single brief loud spike does not cancel grace.
-        assertFalse(s.onRmsChanged(6.5f, nowMs = 1350L))
-        assertFalse(s.onRmsChanged(1.0f, nowMs = 1400L))
+        // Brief loud spike (< 150ms sustained) does not trigger hold.
+        assertNull(s.onRmsChanged(8.5f, nowMs = 1350L))
+        assertNull(s.onRmsChanged(8.5f, nowMs = 1420L))
+        assertNull(s.onRmsChanged(1.0f, nowMs = 1460L))
+        assertFalse(s.provisionalGraceHold)
+
+        // Sustained speech (>= 150ms and >= 2 samples above baseline + 6 dB) triggers a single provisional hold.
+        assertNull(s.onRmsChanged(8.0f, nowMs = 1500L))
+        assertNull(s.onRmsChanged(8.2f, nowMs = 1580L))
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onRmsChanged(8.4f, nowMs = 1650L))
         assertTrue(s.inGracePeriod)
-
-        // Two consecutive speech-level samples cancel grace.
-        assertFalse(s.onRmsChanged(5.5f, nowMs = 1450L))
-        assertTrue(s.onRmsChanged(6.2f, nowMs = 1500L))
-        assertFalse(s.inGracePeriod)
+        assertTrue(s.provisionalGraceHold)
+        // Further loud samples do not infinitely re-extend the hold.
+        assertNull(s.onRmsChanged(8.5f, nowMs = 1800L))
+        assertNull(s.onRmsChanged(8.5f, nowMs = 2000L))
     }
 
-    @Test fun rmsAfterReadyForSpeechCancelsWithoutWaitingForWarmup() {
+    @Test fun rmsAfterReadyForSpeechTriggersProvisionalHoldWithoutWaitingForWarmup() {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("hello", autoSendEnabled = true, nowMs = 1000L)
         s.onReadyForSpeech()
 
-        assertFalse(s.onRmsChanged(6.0f, nowMs = 1020L))
-        assertTrue(s.onRmsChanged(6.5f, nowMs = 1050L))
-        assertFalse(s.inGracePeriod)
+        assertNull(s.onRmsChanged(6.0f, nowMs = 1020L))
+        assertNull(s.onRmsChanged(6.5f, nowMs = 1100L))
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onRmsChanged(6.5f, nowMs = 1170L))
+        assertTrue(s.inGracePeriod)
+        assertTrue(s.provisionalGraceHold)
     }
 
     @Test fun continuationErrorDuringGraceIsIgnoredSoGraceTimerStillSends() {
@@ -166,24 +437,25 @@ class VoiceInputSessionTest {
         assertEquals("タイマーをセット", s.onGraceExpired())
     }
 
-    @Test fun continuationErrorAfterGraceCancelledSendsAccumulatedOrMergedPartialTranscript() {
+    @Test fun continuationErrorAfterProvisionalHoldOrCancelledGraceSendsAccumulatedOrMergedPartialTranscript() {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("音楽をかけて", autoSendEnabled = true, nowMs = 1000L)
-        assertTrue(s.onBeginningOfSpeech())
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onBeginningOfSpeech())
 
-        // No match (7) after false trigger must still deliver accumulated transcript.
+        // No match (7) after false trigger during provisional hold must still deliver accumulated transcript immediately.
         assertEquals(
             VoiceInputSession.ErrorAction.FinishWithAccumulated("音楽をかけて"),
             s.onError(VoiceInputSession.ERROR_NO_MATCH, autoSendEnabled = true),
         )
         assertFalse(s.continuationActive)
+        assertFalse(s.provisionalGraceHold)
         assertEquals("", s.accumulatedTranscript)
 
         // If continuation produced a partial before error 7, preserve and send the merged transcript.
         s.beginNewListen()
         s.onFinalResult("明日の天気と", autoSendEnabled = true, nowMs = 2000L)
-        val partial = s.onPartialResult("週末の予定")
+        val partial = s.onPartialResult("週末の予定", nowMs = 2600L)
         assertTrue(partial.cancelledGrace)
         assertEquals("明日の天気と週末の予定", partial.displayText)
         assertEquals(
@@ -201,13 +473,14 @@ class VoiceInputSessionTest {
         val s = VoiceInputSession()
         s.beginNewListen()
         s.onFinalResult("おはよう", autoSendEnabled = true, nowMs = 1000L)
-        assertTrue(s.onBeginningOfSpeech())
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onBeginningOfSpeech())
 
         assertEquals(
             VoiceInputSession.FinalAction.SendNow("おはよう"),
             s.onFinalResult("  ", autoSendEnabled = true, nowMs = 2000L),
         )
         assertFalse(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
         assertFalse(s.continuationActive)
     }
 
@@ -439,15 +712,18 @@ class VoiceInputSessionTest {
         // Continuation starts after the 400ms recognizer cooldown gap.
         s.onContinuationStarted(1400L)
 
-        // Pop 50ms after continuation mic opens (< 150ms warmup) does not cancel grace.
-        assertFalse(s.onRmsChanged(8.0f, nowMs = 1450L))
-        assertFalse(s.onRmsChanged(8.0f, nowMs = 1500L))
+        // Pop 50ms after continuation mic opens (< 150ms warmup) does not trigger provisional hold.
+        assertNull(s.onRmsChanged(8.0f, nowMs = 1450L))
+        assertNull(s.onRmsChanged(8.0f, nowMs = 1500L))
         assertTrue(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
 
-        // Sustained speech after warmup cancels grace.
-        assertFalse(s.onRmsChanged(6.0f, nowMs = 1560L))
-        assertTrue(s.onRmsChanged(6.5f, nowMs = 1600L))
-        assertFalse(s.inGracePeriod)
+        // Sustained speech (>= 150ms) after warmup triggers provisional hold.
+        assertNull(s.onRmsChanged(6.0f, nowMs = 1560L))
+        assertNull(s.onRmsChanged(6.2f, nowMs = 1640L))
+        assertEquals(VoiceInputSession.PROVISIONAL_HOLD_MS, s.onRmsChanged(6.5f, nowMs = 1710L))
+        assertTrue(s.inGracePeriod)
+        assertTrue(s.provisionalGraceHold)
     }
 
     @Test fun error7ManualModeKeepsCurrentBehavior() {
@@ -610,6 +886,7 @@ class VoiceInputSessionTest {
 
         s.cancel()
         assertFalse(s.inGracePeriod)
+        assertFalse(s.provisionalGraceHold)
         assertFalse(s.continuationActive)
         assertFalse(s.listenRequested)
         assertFalse(s.sessionActive)
