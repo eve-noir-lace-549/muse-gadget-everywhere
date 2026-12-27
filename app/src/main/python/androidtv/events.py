@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 
-SAFE_ACTIONS = frozenset({"screen.show", "screen.clear", "media.play", "media.control", "speech.say",
+SAFE_ACTIONS = frozenset({"screen.show", "screen.clear", "screen.live2d", "media.play", "media.control", "speech.say",
                           "speech.stop", "home.call", "mqtt.publish"})
 DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 LATE_S = 600   # a rule whose time passed while the app was not running still runs this much later, and not after that

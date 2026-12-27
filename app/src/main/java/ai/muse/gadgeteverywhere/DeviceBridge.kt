@@ -212,6 +212,31 @@ class DeviceBridge(context: Context) {
         }
         "screen.clear" -> { LastCard.clear(); hold(null); museScreen.get()?.closeMuseScreen(); screen = JSONObject().put("state", "hidden"); screen }
         "screen.status" -> JSONObject(screen.toString())
+        "screen.live2d" -> {
+            quiet()
+            require(canPresent()) { "Open the app or grant overlay access to show this screen" }
+            val url = if (!params.isNull("url")) params.getString("url") else null
+            val path = if (!params.isNull("path")) params.getString("path") else null
+            val title = if (!params.isNull("title")) params.getString("title") else ""
+            val workspaceRoot = File(app.filesDir, "workspace").apply { mkdirs() }
+            val target = Live2dPolicy.resolveTarget(url = url, path = path, title = title, workspaceRoot = workspaceRoot)
+            val jobId = UUID.randomUUID().toString()
+            val request = JSONObject()
+                .put("job_id", jobId)
+                .put("mode", "live2d")
+                .put("title", target.title)
+                .put("source", target.sourceKind)
+                .apply {
+                    if (url != null) put("url", url)
+                    if (path != null) put("path", path)
+                }
+            val previous = museScreen.get()
+            open(Live2dActivity::class.java, request)
+            if (previous != null && previous !is Live2dActivity && previous !is CallActivity) {
+                previous.closeMuseScreen()
+            }
+            JSONObject().put("state", "requested").put("mode", "live2d").put("job_id", jobId)
+        }
         "media.play" -> {
             quiet()
             require(canPresent()) { "Open the app or grant overlay access to show the player" }

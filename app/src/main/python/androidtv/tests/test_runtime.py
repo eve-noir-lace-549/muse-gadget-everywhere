@@ -48,6 +48,17 @@ def runtime(tmp_path):
     ('events.emit', {'type': 'x', 'data': []}), ('no.such.command', {}),
     ('media.control', {'action': 'volume', 'value': float('nan')}),
     ('screen.show', {'text': 'x' * 140000}), ('screen.show', []),
+    ('screen.live2d', {}),
+    ('screen.live2d', {'url': 'https://example.com/a.html', 'path': 'live2d/index.html'}),
+    ('screen.live2d', {'url': 'file:///etc/passwd'}),
+    ('screen.live2d', {'url': 'javascript:alert(1)'}),
+    ('screen.live2d', {'url': 'https://user:pass@example.com/index.html'}),
+    ('screen.live2d', {'path': '../secret.html'}),
+    ('screen.live2d', {'path': '/etc/passwd'}),
+    ('screen.live2d', {'path': '.hidden/index.html'}),
+    ('screen.live2d', {'path': 'live2d/index.html', 'title': 'x' * 301}),
+    ('screen.live2d', {'path': 123}),
+    ('screen.live2d', {'path': 'live2d/index.html', 'unknown': True}),
 ])
 def test_invalid_requests_never_reach_native(runtime, command, params):
     assert not runtime.run(command, params)['ok']
@@ -414,3 +425,18 @@ def test_streaming_media_specs_and_dispatch(runtime):
     assert [cmd for cmd, _ in runtime.native.calls] == [
         "media.play", "media.play", "media.enqueue", "media.enqueue", "media.control"
     ]
+
+
+def test_screen_live2d_specs_and_dispatch(runtime):
+    specs = runtime.specs()
+    assert "screen.live2d" in specs
+    assert specs["screen.live2d"]["required"] == {}
+    assert {"url", "path", "title"} <= set(specs["screen.live2d"]["optional"])
+
+    assert runtime.run("screen.live2d", {"path": "live2d/index.html"})["ok"]
+    assert runtime.run("screen.live2d", {"url": "https://example.com/live2d/index.html", "title": "Eve"})["ok"]
+    assert runtime.run("automation.put", {
+        "id": "standby_live2d",
+        "actions": [{"command": "screen.live2d", "params": {"path": "live2d/index.html"}}],
+    })["ok"]
+    assert [cmd for cmd, _ in runtime.native.calls] == ["screen.live2d", "screen.live2d"]

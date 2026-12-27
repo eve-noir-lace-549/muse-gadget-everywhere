@@ -107,6 +107,11 @@
         <activity android:name=".ProbeActivity" android:exported="false" />
         <activity android:name=".ReportActivity" android:exported="false" />
         <activity android:name=".DisplayActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity
+            android:name=".Live2dActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout" />
         <activity android:name=".CallActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".VoiceActivity" android:exported="false" android:windowSoftInputMode="stateHidden" />
         <activity android:name=".CameraActivity" android:exported="false" />

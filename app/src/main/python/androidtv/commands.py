@@ -2,6 +2,7 @@
 from copy import deepcopy
 import json
 import math
+from urllib.parse import urlsplit
 from musegadget.executor import COMMAND_SPECS as _UPSTREAM
 _BASE = deepcopy(_UPSTREAM)
 
@@ -29,6 +30,10 @@ SPECS = {
                                   "ttl_s": field("integer", "Hide after 1..86400 seconds; omit to keep open.")}),
     "screen.clear": spec("Close the current content screen."),
     "screen.status": spec("Read what the content screen actually rendered."),
+    "screen.live2d": spec("Show a fullscreen Live2D WebView from an HTTP(S) URL or a relative workspace file path. Requires foreground or overlay grant.",
+                          optional={"url": field("string", "HTTP(S) URL to display."),
+                                    "path": field("string", "Relative workspace file path, e.g. live2d/index.html."),
+                                    "title": TEXT}),
     "media.play": spec("Play audio/video on this Android device without needing a Cast receiver. Returns a job and observed player state.",
                        {"url": URL}, {"title": TEXT, "mime": TEXT,
                                       "queue": field("array", "Additional media URL strings, max 50."),
@@ -161,3 +166,31 @@ def validate(command, params, specs):
             raise ValueError(f"{key} must be {kind}")
         if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{key} must be finite")
+    if command == "screen.live2d":
+        _validate_live2d(params)
+
+
+def _validate_live2d(params):
+    has_url, has_path = "url" in params, "path" in params
+    if has_url == has_path:
+        raise ValueError("specify either url or path, not both" if has_url else "url or path is required")
+    title = params.get("title", "")
+    if len(title) > 300:
+        raise ValueError("title is too long")
+    if has_url:
+        url = params["url"]
+        if not url or len(url) > 4096 or "\x00" in url or any(c.isspace() for c in url):
+            raise ValueError("invalid live2d URL")
+        parts = urlsplit(url)
+        port = parts.port
+        if (parts.scheme.lower() not in ("http", "https") or not parts.hostname
+                or parts.username is not None or parts.password is not None
+                or (port is not None and port <= 0)):
+            raise ValueError("only HTTP(S) URLs without credentials are supported")
+    else:
+        path = params["path"]
+        if not path or len(path) > 4096 or "\x00" in path or "\\" in path or "://" in path or path.startswith("/"):
+            raise ValueError("path must be a relative workspace path")
+        segments = path.split("/")
+        if any(p in ("", ".", "..") or p.startswith(".") for p in segments):
+            raise ValueError("that path is outside the workspace or is reserved")
